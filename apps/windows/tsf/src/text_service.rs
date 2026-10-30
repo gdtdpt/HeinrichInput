@@ -44,7 +44,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use heinrich_ui::{Dir, Rect};
-use heinrich_win_ui::{Event, Hit};
+use heinrich_win_ui::{Event, Hit, SENTINEL_HEAL_AT};
 use windows::core::{
     implement, ComObjectInterface, IUnknown, Interface, Ref, Result, BOOL, BSTR, GUID,
 };
@@ -954,6 +954,26 @@ impl Core {
             // 光标所在屏的 DPI，最多滞后一个键）。
             Event::DpiChanged(dpi) => {
                 tsf_debug!("#{} 显示器 DPI 变为 {dpi}，下一个键重新定位", self.seq);
+            }
+            // 像素哨兵（D113）：窗口可见但 DWM 没合成。已由窗口内部强制重建，
+            // 这里只留痕——「重建后下一键是否恢复」直接看后续采样是否还报警。
+            Event::SentinelMiss {
+                miss,
+                expected,
+                actual,
+                healed,
+            } => {
+                if healed {
+                    tsf_error!(
+                        "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}（连续 {miss} 次不符），已强制重建（隐藏→显示）",
+                        self.seq
+                    );
+                } else {
+                    tsf_info!(
+                        "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}（{miss}/{SENTINEL_HEAL_AT}）",
+                        self.seq
+                    );
+                }
             }
         }
     }

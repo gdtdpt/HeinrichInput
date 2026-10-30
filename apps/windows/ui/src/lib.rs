@@ -65,6 +65,7 @@ mod text;
 pub use keycap_window::{CapData, KeycapWindow, Keycaps, PreparedKeycaps, KEYCAP_FOOTNOTE};
 pub use render::Theme;
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Once;
 
@@ -72,20 +73,32 @@ use heinrich_ui::{
     layout, page_nav, page_slice, CandidateText, Dir, Layout, LayoutInput, Metrics, Rect,
 };
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    GetDC, MonitorFromPoint, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC,
-    MONITOR_DEFAULTTONEAREST,
+    GetDC, GetPixel, MonitorFromPoint, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+    CLR_INVALID, HDC, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassW,
-    SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WNDPROC,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
+    RegisterClassW, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
+    WNDCLASSW, WNDPROC, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
+
+/// 像素哨兵的单通道容差（D113）。
+///
+/// 屏幕合成走 DWM 色彩管理，纯白背景读回来也可能偏一两个值；取 12 意味着
+/// 只有「根本不是我们的窗口在那一刻占着这个像素」才会被判为不符。
+pub const SENTINEL_TOLERANCE: i32 = 12;
+/// 连续不符多少次后强制重建。1 次可能是瞬时的（例如用户正拿全屏窗盖住屏幕，
+/// PlainSnip 截图时就是这样），连续两次仍不符才认定 DWM 没在合成我们。
+pub const SENTINEL_HEAL_AT: u32 = 2;
 
 /// 候选集。分页信息在这里，具体的矩形由几何层算。
 #[derive(Clone, Debug)]
@@ -148,6 +161,19 @@ pub enum Event {
     Click(Hit),
     /// 窗口所在显示器的 DPI 变了（拖到另一块屏）。调用方应重新 `prepare` + `show`。
     DpiChanged(u32),
+    /// 像素哨兵报警（D113）：窗口在 Win32 层是可见的，但屏幕上那个像素读回来
+    /// 不是我们画的内容——DWM 没把这个分层窗口合成上屏（真机 10-30 实证过的
+    /// 故障层）。`healed` = 本窗已自动做了一次「隐藏→显示」强制重建。
+    SentinelMiss {
+        /// 连续不符次数（含本次）。
+        miss: u32,
+        /// 应为的背景色 RGB。
+        expected: [u8; 3],
+        /// 屏幕实读 RGB。
+        actual: [u8; 3],
+        /// 本次是否触发了强制重建。
+        healed: bool,
+    },
 }
 
 /// 候选窗。一个进程里可以只建一个、反复 `show` / `hide`。
@@ -163,6 +189,9 @@ struct State {
     layout: Option<Layout>,
     on_event: Option<Box<dyn FnMut(Event)>>,
     visible: bool,
+    /// 像素哨兵连续不符的次数（D113）。跨组合保留：窗口真坏了的话，下一次
+    /// 组合的第一个采样就能凑满次数、立刻重建。
+    sentinel_miss: Cell<u32>,
 }
 
 impl CandidateWindow {
@@ -177,6 +206,7 @@ impl CandidateWindow {
             layout: None,
             on_event: None,
             visible: false,
+            sentinel_miss: Cell::new(0),
         });
 
         let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
@@ -315,6 +345,11 @@ impl CandidateWindow {
 
     /// 画出来并显示在 `at`（屏幕坐标，左上角）。
     pub fn show(&mut self, prepared: &Prepared, at: (i32, i32)) -> Result<()> {
+        // D113 像素哨兵：趁本窗还带着**上一键**的内容挂在屏幕上，先实拍一眼。
+        // 此时窗口已上屏数百毫秒，DWM 早就合成完了——「不可见故障」的窗口在
+        // 这一刻读回来的就是别的东西。等这次 show 之后再判（重建要叠在新内容上）。
+        let sample = self.sentinel_sample();
+
         // 设备丢失时重画一次就够了：`draw` 已经把 surface 扔了，第二次会重建。
         if !self.state.renderer.draw(prepared, &self.state.theme)? {
             self.state.renderer.draw(prepared, &self.state.theme)?;
@@ -361,7 +396,91 @@ impl CandidateWindow {
 
         self.state.layout = Some(prepared.layout.clone());
         self.state.visible = true;
+
+        if let Some((expected, actual)) = sample {
+            self.sentinel_judge(expected, actual);
+        }
         Ok(())
+    }
+
+    /// 屏幕实拍：窗口顶边中点的颜色。`None` = 当前不可见（还没上过屏，无从
+    /// 校验）或窗口太小没有可靠的采样点。
+    ///
+    /// 选顶边中点的理由：① 圆角只削四角，顶边中点一定是背景色填充；② 任何
+    /// 布局（翻页、emoji、码提示 chip）在这一行都是纯背景，不踩文字与高亮。
+    /// 坐标用物理像素——`GetWindowRect` 与位图都是物理像素，直接对应。
+    fn sentinel_sample(&self) -> Option<([u8; 3], [u8; 3])> {
+        if !self.state.visible {
+            return None;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
+            return None;
+        }
+        let w = (r.right - r.left) as usize;
+        let h = (r.bottom - r.top) as usize;
+        if w < 40 || h < 20 {
+            return None;
+        }
+        let hdc = unsafe { GetDC(None) };
+        let px = unsafe { GetPixel(hdc, r.left + (w / 2) as i32, r.top + 4) };
+        unsafe { ReleaseDC(None, hdc) };
+        if px == COLORREF(CLR_INVALID) {
+            return None;
+        }
+        // COLORREF = 0x00BBGGRR，拆成 RGB。
+        let actual = [
+            (px.0 & 0xff) as u8,
+            ((px.0 >> 8) & 0xff) as u8,
+            ((px.0 >> 16) & 0xff) as u8,
+        ];
+        let b = self.state.theme.background;
+        let expected = [
+            (b[0] * 255.0) as u8,
+            (b[1] * 255.0) as u8,
+            (b[2] * 255.0) as u8,
+        ];
+        Some((expected, actual))
+    }
+
+    /// 裁决一次实拍：不符计数，凑满 [`SENTINEL_HEAL_AT`] 就强制重建。
+    ///
+    /// 重建的动作就是真机实验里治好两台宿主的那个：一次**真实的** `隐藏→显示`
+    /// 转变，逼 DWM 把分层窗口的重定向表面重新挂上。健康时 hide/show 来回是
+    /// 同一帧内容，肉眼不可见。
+    fn sentinel_judge(&mut self, expected: [u8; 3], actual: [u8; 3]) {
+        let diff = [
+            (expected[0] as i32 - actual[0] as i32).abs(),
+            (expected[1] as i32 - actual[1] as i32).abs(),
+            (expected[2] as i32 - actual[2] as i32).abs(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        if diff <= SENTINEL_TOLERANCE {
+            self.state.sentinel_miss.set(0);
+            return;
+        }
+        let miss = self.state.sentinel_miss.get() + 1;
+        self.state.sentinel_miss.set(miss);
+        let healed = if miss >= SENTINEL_HEAL_AT {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.state.sentinel_miss.set(0);
+            true
+        } else {
+            false
+        };
+        if let Some(cb) = self.state.on_event.as_mut() {
+            cb(Event::SentinelMiss {
+                miss,
+                expected,
+                actual,
+                healed,
+            });
+        }
     }
 
     pub fn hide(&mut self) {
