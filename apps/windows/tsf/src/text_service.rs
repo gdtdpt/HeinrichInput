@@ -955,8 +955,9 @@ impl Core {
             Event::DpiChanged(dpi) => {
                 tsf_debug!("#{} 显示器 DPI 变为 {dpi}，下一个键重新定位", self.seq);
             }
-            // 像素哨兵（D113）：窗口可见但 DWM 没合成。已由窗口内部强制重建，
-            // 这里只留痕——「重建后下一键是否恢复」直接看后续采样是否还报警。
+            // 像素哨兵（D113/D114）：窗口可见但 DWM 没合成。已由窗口内部隐藏，
+            // 60ms 后（下一轮消息循环，跨合成帧）重新显示；这里只留痕——「重建
+            // 后下一键是否恢复」直接看后续采样是否还报警。
             Event::SentinelMiss {
                 miss,
                 expected,
@@ -965,7 +966,7 @@ impl Core {
             } => {
                 if healed {
                     tsf_error!(
-                        "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}（连续 {miss} 次不符），已强制重建（隐藏→显示）",
+                        "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}（连续 {miss} 次不符），已隐藏，60ms 后重新显示（跨帧重建）",
                         self.seq
                     );
                 } else {

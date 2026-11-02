@@ -83,12 +83,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
-    RegisterClassW, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
-    WNDCLASSW, WNDPROC, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    LoadCursorW, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_NCCREATE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WNDPROC, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 像素哨兵的单通道容差（D113）。
@@ -99,6 +99,16 @@ pub const SENTINEL_TOLERANCE: i32 = 12;
 /// 连续不符多少次后强制重建。1 次可能是瞬时的（例如用户正拿全屏窗盖住屏幕，
 /// PlainSnip 截图时就是这样），连续两次仍不符才认定 DWM 没在合成我们。
 pub const SENTINEL_HEAL_AT: u32 = 2;
+/// 哨兵重建里「隐藏」与「重新显示」的最小间隔（D114）。
+///
+/// **为什么必须跨帧**：10-30 真机 17 次重建全部无效，而外部一次 `ShowWindow`
+/// 一秒治好——区别就在这里。DWM 按帧合成，同一帧内的 hide+show 会被合并成
+/// 「一直可见」，重定向表面根本不重建；只有横跨至少一个合成帧的**真实**
+/// 「假→真」翻转才会逼 DWM 把表面重新挂上。60ms > 60Hz 的一帧（16.7ms），
+/// 留两帧余量。
+pub const SENTINEL_RESHOW_DELAY_MS: u32 = 60;
+/// 哨兵延迟重显示用的定时器 id（仅此一个定时器，独占无冲突）。
+const TIMER_SENTINEL_SHOW: usize = 1;
 
 /// 候选集。分页信息在这里，具体的矩形由几何层算。
 #[derive(Clone, Debug)]
@@ -192,6 +202,8 @@ struct State {
     /// 像素哨兵连续不符的次数（D113）。跨组合保留：窗口真坏了的话，下一次
     /// 组合的第一个采样就能凑满次数、立刻重建。
     sentinel_miss: Cell<u32>,
+    /// 哨兵重建已隐藏、等定时器跨帧重显示（D114）。此期间窗口对外不可见。
+    pending_reshow: Cell<bool>,
 }
 
 impl CandidateWindow {
@@ -207,6 +219,7 @@ impl CandidateWindow {
             on_event: None,
             visible: false,
             sentinel_miss: Cell::new(0),
+            pending_reshow: Cell::new(false),
         });
 
         let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
@@ -445,9 +458,11 @@ impl CandidateWindow {
 
     /// 裁决一次实拍：不符计数，凑满 [`SENTINEL_HEAL_AT`] 就强制重建。
     ///
-    /// 重建的动作就是真机实验里治好两台宿主的那个：一次**真实的** `隐藏→显示`
-    /// 转变，逼 DWM 把分层窗口的重定向表面重新挂上。健康时 hide/show 来回是
-    /// 同一帧内容，肉眼不可见。
+    /// 重建的动作是真机实验里治好宿主的那个：一次**真实的**、横跨合成帧的
+    /// `隐藏→显示` 转变，逼 DWM 把分层窗口的重定向表面重新挂上。D114 的教训：
+    /// hide 和 show **不能背靠背**——DWM 按帧合并状态变化，同帧内的隐藏+显示
+    /// 等于什么都没发生（10-30 真机 17 次重建全部无效）。所以这里只做「隐藏 +
+    /// 起定时器」，重显示在 [`SENTINEL_RESHOW_DELAY_MS`] 后由 `WM_TIMER` 完成。
     fn sentinel_judge(&mut self, expected: [u8; 3], actual: [u8; 3]) {
         let diff = [
             (expected[0] as i32 - actual[0] as i32).abs(),
@@ -466,7 +481,19 @@ impl CandidateWindow {
         let healed = if miss >= SENTINEL_HEAL_AT {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                // 起定时器前先清掉可能残留的旧定时器（幂等：SetTimer 同 id
+                // 只会重置计时，但显式清理让状态机更直白）。
+                let _ = KillTimer(Some(self.hwnd), TIMER_SENTINEL_SHOW);
+                if SetTimer(
+                    Some(self.hwnd),
+                    TIMER_SENTINEL_SHOW,
+                    SENTINEL_RESHOW_DELAY_MS,
+                    None,
+                ) != 0
+                {
+                    self.state.pending_reshow.set(true);
+                    self.state.visible = false;
+                }
             }
             self.state.sentinel_miss.set(0);
             true
@@ -484,6 +511,12 @@ impl CandidateWindow {
     }
 
     pub fn hide(&mut self) {
+        // 哨兵重建的延迟重显示若还没到点，组合就结束了——取消，别把窗口
+        // 又亮回去（空布局上屏）。
+        if self.state.pending_reshow.get() {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SENTINEL_SHOW) };
+            self.state.pending_reshow.set(false);
+        }
         if self.state.visible {
             let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             self.state.visible = false;
@@ -606,6 +639,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(state) = unsafe { state_of(hwnd) } {
                 if let Some(cb) = state.on_event.as_mut() {
                     cb(Event::DpiChanged(dpi));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SENTINEL_SHOW => {
+            // 哨兵重建的下半场（D114）：距离 SW_HIDE 已经过了一个以上合成帧，
+            // 这次的 `SW_SHOWNOACTIVATE` 是一次真实的「假→真」翻转，DWM 不得不
+            // 重建重定向表面。若下一键的 show() 抢先显示过了，这里是幂等 no-op。
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_SENTINEL_SHOW) };
+            if let Some(state) = unsafe { state_of(hwnd) } {
+                if state.pending_reshow.replace(false) {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    state.visible = true;
                 }
             }
             LRESULT(0)
