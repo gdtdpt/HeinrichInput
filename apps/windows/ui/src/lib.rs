@@ -76,6 +76,7 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetDC, GetPixel, MonitorFromPoint, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
     CLR_INVALID, HDC, MONITOR_DEFAULTTONEAREST,
@@ -83,12 +84,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, KillTimer,
-    LoadCursorW, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_NCCREATE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WNDPROC, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    WindowFromPoint, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GW_HWNDPREV,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WNDPROC, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 像素哨兵的单通道容差（D113）。
@@ -109,6 +112,27 @@ pub const SENTINEL_HEAL_AT: u32 = 2;
 pub const SENTINEL_RESHOW_DELAY_MS: u32 = 60;
 /// 哨兵延迟重显示用的定时器 id（仅此一个定时器，独占无冲突）。
 const TIMER_SENTINEL_SHOW: usize = 1;
+
+/// 哨兵报警时顺手采集的现场：**谁占着我们该占的那块屏**。
+///
+/// D113 只报了「像素不对」，D114 的重建又整轮无效，等于知道坏却不知道坏在哪
+/// （被人压住？没合成？内容透明？）。这一组读数就是为下次复现准备的分诊表：
+/// 采样点命中的窗口、z-order 上紧邻我们上方的窗口，一眼分清三种可能。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SentinelDiag {
+    /// 采样那一刻我们的窗口是不是 WS_VISIBLE。
+    pub visible: bool,
+    /// DWM cloak 值（0 = 未被扣住）。
+    pub cloaked: u32,
+    /// 采样点 `WindowFromPoint` 命中的窗口进程号（0 = 无窗口）。
+    pub hit_pid: u32,
+    /// 命中窗口的类名（UTF-16，NUL 结尾；未命中则全 0）。
+    pub hit_class: [u16; 24],
+    /// z-order 上**紧邻我们上方**那个窗口的进程号（`GetWindow(GW_HWNDPREV)`）。
+    pub prev_pid: u32,
+    /// 上方窗口的类名。
+    pub prev_class: [u16; 24],
+}
 
 /// 候选集。分页信息在这里，具体的矩形由几何层算。
 #[derive(Clone, Debug)]
@@ -171,9 +195,9 @@ pub enum Event {
     Click(Hit),
     /// 窗口所在显示器的 DPI 变了（拖到另一块屏）。调用方应重新 `prepare` + `show`。
     DpiChanged(u32),
-    /// 像素哨兵报警（D113）：窗口在 Win32 层是可见的，但屏幕上那个像素读回来
-    /// 不是我们画的内容——DWM 没把这个分层窗口合成上屏（真机 10-30 实证过的
-    /// 故障层）。`healed` = 本窗已自动做了一次「隐藏→显示」强制重建。
+    /// 像素哨兵报警（D113/D114）：窗口在 Win32 层是可见的，但屏幕上那个像素
+    /// 读回来不是我们画的内容。`level` 说明本次用了哪一级自愈：
+    /// `0` = 只计数，`1` = 隐藏 + 跨帧重显示，`2` = 销毁重建窗口。
     SentinelMiss {
         /// 连续不符次数（含本次）。
         miss: u32,
@@ -181,8 +205,10 @@ pub enum Event {
         expected: [u8; 3],
         /// 屏幕实读 RGB。
         actual: [u8; 3],
-        /// 本次是否触发了强制重建。
-        healed: bool,
+        /// 本次执行的自愈等级（见类型注释）。
+        level: u8,
+        /// 现场读数，用于分诊「被压住 / 没合成 / 内容透明」。
+        diag: SentinelDiag,
     },
 }
 
@@ -204,13 +230,17 @@ struct State {
     sentinel_miss: Cell<u32>,
     /// 哨兵重建已隐藏、等定时器跨帧重显示（D114）。此期间窗口对外不可见。
     pending_reshow: Cell<bool>,
+    /// 上一帧显示的位置：销毁重建后要按同一个位置重新上屏（D115）。
+    last_at: Cell<(i32, i32)>,
+    /// 本次故障已升到第几级自愈（D115）。1 = 跨帧重显示试过了，2 及以上 = 销毁重建。
+    /// 采样恢复正常即归零。
+    heal_level: Cell<u8>,
 }
 
 impl CandidateWindow {
     /// 建一个隐藏的候选窗。窗口从此刻起归本线程，直到 drop。
     pub fn new(theme: Theme) -> Result<Self> {
         register_class()?;
-        let hinstance = unsafe { GetModuleHandleW(None)? };
 
         let state = Box::new(State {
             renderer: render::Renderer::new()?,
@@ -220,27 +250,11 @@ impl CandidateWindow {
             visible: false,
             sentinel_miss: Cell::new(0),
             pending_reshow: Cell::new(false),
+            last_at: Cell::new((0, 0)),
+            heal_level: Cell::new(0),
         });
 
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                CLASS_NAME,
-                w!("亨利候选窗"),
-                WS_POPUP | WS_CLIPSIBLINGS,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(HINSTANCE(hinstance.0)),
-                // 窗口过程在 `WM_NCCREATE` 里把它存进 GWLP_USERDATA。
-                // 生命周期由 `CandidateWindow` 保证：drop 时先 DestroyWindow。
-                Some(&*state as *const State as *const core::ffi::c_void),
-            )
-        }?;
+        let hwnd = unsafe { create_window(&*state as *const State) }?;
 
         Ok(Self { hwnd, state })
     }
@@ -363,6 +377,27 @@ impl CandidateWindow {
         // 这一刻读回来的就是别的东西。等这次 show 之后再判（重建要叠在新内容上）。
         let sample = self.sentinel_sample();
 
+        self.present(prepared, at)?;
+        self.state.last_at.set(at);
+
+        if let Some((expected, actual, diag)) = sample {
+            if let Some(level) = self.sentinel_judge(expected, actual, diag) {
+                // D115：自愈分级。1 级 = 隐藏 + 跨帧重显示（D114 那条路，对
+                // 「表面偶发脱挂」有效）；连续升到 2 级 = 销毁重建窗口——新 hwnd
+                // 意味着新的 DWM 表面、新的 z-order 入场位置，把「被人压住 /
+                // 没合成 / 内容透明」三种可能一网打尽。prepared 就在手边，
+                // 重建后立刻按同一位置重新上屏，用户看不到闪断。
+                if level >= 2 {
+                    self.recreate(prepared)?;
+                    self.state.last_at.set(at);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 把当前内容画到屏幕上（重画 → ULW → 显示）。`show` 与销毁重建共用。
+    fn present(&mut self, prepared: &Prepared, at: (i32, i32)) -> Result<()> {
         // 设备丢失时重画一次就够了：`draw` 已经把 surface 扔了，第二次会重建。
         if !self.state.renderer.draw(prepared, &self.state.theme)? {
             self.state.renderer.draw(prepared, &self.state.theme)?;
@@ -409,11 +444,28 @@ impl CandidateWindow {
 
         self.state.layout = Some(prepared.layout.clone());
         self.state.visible = true;
-
-        if let Some((expected, actual)) = sample {
-            self.sentinel_judge(expected, actual);
-        }
         Ok(())
+    }
+
+    /// 销毁旧窗、按同一份 `State` 建新窗并立刻重新上屏（D115）。
+    ///
+    /// **为什么敢下这个狠手**：11-02、11-04 两次故障里，进程内的 hide/show
+    /// （含跨帧延迟）共 29 次全部无效，而另一个进程一次 `ShowWindow` 就好。
+    /// 新 hwnd 会把 DWM 表面、z-order 位置、可见位这些「不可观测状态」全部归零，
+    /// 是唯一不依赖病因判断的手段。代价是 ~1ms 建窗 + 一次 ULW，故障态下本就
+    /// 看不见窗口，不存在闪烁问题。
+    fn recreate(&mut self, prepared: &Prepared) -> Result<()> {
+        let at = self.state.last_at.get();
+        if !self.hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+        self.state.visible = false;
+        self.state.layout = None;
+        self.state.pending_reshow.set(false);
+
+        let hwnd = unsafe { create_window(&*self.state as *const State) }?;
+        self.hwnd = hwnd;
+        self.present(prepared, at)
     }
 
     /// 屏幕实拍：窗口顶边中点的颜色。`None` = 当前不可见（还没上过屏，无从
@@ -422,7 +474,7 @@ impl CandidateWindow {
     /// 选顶边中点的理由：① 圆角只削四角，顶边中点一定是背景色填充；② 任何
     /// 布局（翻页、emoji、码提示 chip）在这一行都是纯背景，不踩文字与高亮。
     /// 坐标用物理像素——`GetWindowRect` 与位图都是物理像素，直接对应。
-    fn sentinel_sample(&self) -> Option<([u8; 3], [u8; 3])> {
+    fn sentinel_sample(&self) -> Option<([u8; 3], [u8; 3], SentinelDiag)> {
         if !self.state.visible {
             return None;
         }
@@ -435,8 +487,10 @@ impl CandidateWindow {
         if w < 40 || h < 20 {
             return None;
         }
+        let sx = r.left + (w / 2) as i32;
+        let sy = r.top + 4;
         let hdc = unsafe { GetDC(None) };
-        let px = unsafe { GetPixel(hdc, r.left + (w / 2) as i32, r.top + 4) };
+        let px = unsafe { GetPixel(hdc, sx, sy) };
         unsafe { ReleaseDC(None, hdc) };
         if px == COLORREF(CLR_INVALID) {
             return None;
@@ -453,17 +507,58 @@ impl CandidateWindow {
             (b[1] * 255.0) as u8,
             (b[2] * 255.0) as u8,
         ];
-        Some((expected, actual))
+        Some((expected, actual, self.sentinel_diag(sx, sy)))
     }
 
-    /// 裁决一次实拍：不符计数，凑满 [`SENTINEL_HEAL_AT`] 就强制重建。
+    /// 采集现场读数（D115）：采样点命中谁、z-order 上谁压着我们、可见位、cloak。
+    fn sentinel_diag(&self, sx: i32, sy: i32) -> SentinelDiag {
+        let mut diag = SentinelDiag {
+            visible: unsafe { IsWindowVisible(self.hwnd).as_bool() },
+            ..Default::default()
+        };
+        let mut cloaked = 0u32;
+        unsafe {
+            let _ = DwmGetWindowAttribute(
+                self.hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+        diag.cloaked = cloaked;
+
+        let pt = POINT { x: sx, y: sy };
+        let hit = unsafe { WindowFromPoint(pt) };
+        if !hit.0.is_null() {
+            diag.hit_pid = pid_of(hit);
+            diag.hit_class = class_of(hit);
+        }
+        let prev = unsafe { GetWindow(self.hwnd, GW_HWNDPREV) };
+        if let Ok(prev) = prev {
+            if !prev.0.is_null() {
+                diag.prev_pid = pid_of(prev);
+                diag.prev_class = class_of(prev);
+            }
+        }
+        diag
+    }
+
+    /// 裁决一次实拍：不符计数，凑满 [`SENTINEL_HEAL_AT`] 就升级自愈。
     ///
-    /// 重建的动作是真机实验里治好宿主的那个：一次**真实的**、横跨合成帧的
-    /// `隐藏→显示` 转变，逼 DWM 把分层窗口的重定向表面重新挂上。D114 的教训：
-    /// hide 和 show **不能背靠背**——DWM 按帧合并状态变化，同帧内的隐藏+显示
-    /// 等于什么都没发生（10-30 真机 17 次重建全部无效）。所以这里只做「隐藏 +
-    /// 起定时器」，重显示在 [`SENTINEL_RESHOW_DELAY_MS`] 后由 `WM_TIMER` 完成。
-    fn sentinel_judge(&mut self, expected: [u8; 3], actual: [u8; 3]) {
+    /// 返回本次执行的自愈等级（`None` = 只计数没动手）。
+    ///
+    /// - 1 级：真机实验里治好宿主的那个动作——一次**真实的**、横跨合成帧的
+    ///   `隐藏→显示` 转变。D114 的教训：hide 与 show **不能背靠背**（同帧内的
+    ///   隐藏+显示会被 DWM 合并成没变），所以这里只「隐藏 + 起定时器」，
+    ///   重显示在 [`SENTINEL_RESHOW_DELAY_MS`] 后由 `WM_TIMER` 完成。
+    /// - 2 级：1 级试过仍不符（11-04 真机：连续 12 次 1 级全部无效），改为
+    ///   销毁重建窗口，由调用方执行（它手里有 `Prepared`，重建后要立刻重画）。
+    fn sentinel_judge(
+        &mut self,
+        expected: [u8; 3],
+        actual: [u8; 3],
+        diag: SentinelDiag,
+    ) -> Option<u8> {
         let diff = [
             (expected[0] as i32 - actual[0] as i32).abs(),
             (expected[1] as i32 - actual[1] as i32).abs(),
@@ -474,40 +569,49 @@ impl CandidateWindow {
         .unwrap_or(0);
         if diff <= SENTINEL_TOLERANCE {
             self.state.sentinel_miss.set(0);
-            return;
+            self.state.heal_level.set(0);
+            return None;
         }
         let miss = self.state.sentinel_miss.get() + 1;
         self.state.sentinel_miss.set(miss);
-        let healed = if miss >= SENTINEL_HEAL_AT {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                // 起定时器前先清掉可能残留的旧定时器（幂等：SetTimer 同 id
-                // 只会重置计时，但显式清理让状态机更直白）。
-                let _ = KillTimer(Some(self.hwnd), TIMER_SENTINEL_SHOW);
-                if SetTimer(
-                    Some(self.hwnd),
-                    TIMER_SENTINEL_SHOW,
-                    SENTINEL_RESHOW_DELAY_MS,
-                    None,
-                ) != 0
-                {
-                    self.state.pending_reshow.set(true);
-                    self.state.visible = false;
-                }
-            }
+
+        let mut level = 0u8;
+        if miss >= SENTINEL_HEAL_AT {
             self.state.sentinel_miss.set(0);
-            true
-        } else {
-            false
-        };
+            let next = self.state.heal_level.get().saturating_add(1);
+            self.state.heal_level.set(next);
+            if next == 1 {
+                // 1 级：隐藏 + 跨帧重显示，动作就地做完（不需要 Prepared）。
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    let _ = KillTimer(Some(self.hwnd), TIMER_SENTINEL_SHOW);
+                    if SetTimer(
+                        Some(self.hwnd),
+                        TIMER_SENTINEL_SHOW,
+                        SENTINEL_RESHOW_DELAY_MS,
+                        None,
+                    ) != 0
+                    {
+                        self.state.pending_reshow.set(true);
+                        self.state.visible = false;
+                    }
+                }
+                level = 1;
+            } else {
+                // 2 级起：销毁重建，交给调用方（它要重新上屏）。
+                level = 2;
+            }
+        }
         if let Some(cb) = self.state.on_event.as_mut() {
             cb(Event::SentinelMiss {
                 miss,
                 expected,
                 actual,
-                healed,
+                level,
+                diag,
             });
         }
+        (level > 0).then_some(level)
     }
 
     pub fn hide(&mut self) {
@@ -558,6 +662,33 @@ impl Drop for CandidateWindow {
 
 const CLASS_NAME: PCWSTR = w!("HeinrichCandidateWindowV1");
 
+/// 建一个候选窗壳（隐藏、零尺寸），把 `state` 指针塞进 `GWLP_USERDATA`（D115：
+/// 从 `new` 里抽出来，销毁重建要用同一份 `State` 重新建窗）。
+///
+/// # Safety
+/// 调用方必须保证 `state` 在窗口存活期间一直有效，且窗口销毁早于 `State` 释放。
+unsafe fn create_window(state: *const State) -> Result<HWND> {
+    let hinstance = unsafe { GetModuleHandleW(None)? };
+    let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    unsafe {
+        CreateWindowExW(
+            ex_style,
+            CLASS_NAME,
+            w!("亨利候选窗"),
+            WS_POPUP | WS_CLIPSIBLINGS,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(HINSTANCE(hinstance.0)),
+            // 窗口过程在 `WM_NCCREATE` 里把它存进 GWLP_USERDATA。
+            Some(state as *const core::ffi::c_void),
+        )
+    }
+}
+
 static REGISTER_ONCE: Once = Once::new();
 static CLASS_ATOM: AtomicU16 = AtomicU16::new(0);
 
@@ -607,6 +738,26 @@ unsafe fn state_of(hwnd: HWND) -> Option<&'static mut State> {
     unsafe { ptr.as_mut() }
 }
 
+/// 窗口所属进程号（诊断用：`WindowFromPoint` 命中的是谁）。
+fn pid_of(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32)) };
+    pid
+}
+
+/// 类名转成定长 UTF-16 缓冲（诊断用，超长截断）。
+fn class_of(hwnd: HWND) -> [u16; 24] {
+    let mut buf = [0u16; 24];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return [0u16; 24];
+    }
+    // 保证 NUL 结尾，调用方按 NUL 截断。
+    let n = (n as usize).min(23);
+    buf[n] = 0;
+    buf
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCCREATE => {
@@ -644,13 +795,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_SENTINEL_SHOW => {
-            // 哨兵重建的下半场（D114）：距离 SW_HIDE 已经过了一个以上合成帧，
-            // 这次的 `SW_SHOWNOACTIVATE` 是一次真实的「假→真」翻转，DWM 不得不
-            // 重建重定向表面。若下一键的 show() 抢先显示过了，这里是幂等 no-op。
+            // 哨兵重建的下半场（D114/D115）：距离 SW_HIDE 已经过了一个以上合成帧，
+            // 这次的显示是一次真实的「假→真」翻转。
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_SENTINEL_SHOW) };
             if let Some(state) = unsafe { state_of(hwnd) } {
                 if state.pending_reshow.replace(false) {
-                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    // D115：显示的同时把自己重新插到 topmost 带的顶部。外部
+                    // `ShowWindow` 之所以一碰就好，很可能就是因为它顺带做了这件事
+                    // （把窗口提到同带最前），而进程内对「已可见」窗口调 ShowWindow
+                    // 是个 no-op，位置一直没变。
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
+                    };
                     state.visible = true;
                 }
             }

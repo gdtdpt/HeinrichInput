@@ -2617,6 +2617,44 @@ DWM 按帧合成，同一帧内的 hide+show 被合并成「一直可见」，�
 只有**一条**「连续 2 次不符，已隐藏，60ms 后重新显示（跨帧重建）」，
 下一键起恢复——不再像 dev6 那样每键报警 17 连发；健康时仍零哨兵日志。
 
+### 4.42 dev8：自愈分级（提顶 + 销毁重建）与现场诊断（D115，1.1.5-dev8）
+
+**dev7 真机结果（11-04 13:29）：跨帧延迟重显示同样无效，12 连发全灭。**
+同一时段对照：
+
+| 动作 | 谁执行 | 结果 |
+|---|---|---|
+| `SW_HIDE` + 60ms + `SW_SHOWNOACTIVATE` | 我们进程内 | 12/12 无效 |
+| `ShowWindow(SW_SHOWNA)` | 外部进程 | **一次即恢复**（0x1F1F1F → 0xFFFFFF） |
+| `SW_HIDE` → 120ms → `SW_SHOWNA` | 外部进程 | **一次即恢复** |
+
+⇒ 动作本身有效，**进程内调用无效**。窗口本体、内容、cloak、topmost 全正常，
+差异只剩「谁调用」与「有没有把窗口真的插回 topmost 带最前」：进程内对**已可见**
+窗口调 `ShowWindow` 是 no-op，z-order 一动不动。
+
+**dev8 两级自愈**：
+
+1. **1 级**：`SW_HIDE` + `SetTimer(60ms)` → `WM_TIMER` 里
+   `SetWindowPos(hwnd, HWND_TOPMOST, …, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)`
+   ——显示的同时强制插回 topmost 带首。
+2. **2 级**（1 级试过仍不符）：**销毁重建窗口**。新 hwnd = 新 DWM 表面 + 新
+   z-order 入场位，把「被压住 / 没合成 / 内容透明」三种可能一网打尽；重建后按
+   `last_at` 立刻 ULW 重新上屏。采样恢复正常即把级别归零（`State.heal_level`）。
+
+**现场诊断**（`SentinelDiag`，随 `Event::SentinelMiss` 上报）：
+
+```
+I #1 候选窗哨兵：屏幕实测 RGB [31,31,31] ≠ 应为 [255,255,255]（miss=1）
+   | 我们 vis=true cloak=0 | 采样点命中 pid=21460 cls=Chrome_RenderWidgetHostHWND
+   | z序上方 pid=21460 cls=Chrome_WidgetWin_1 → 1 级自愈：隐藏 + 60ms 跨帧重显示
+```
+
+分诊表：命中/z序上方是**他人进程** ⇒ 被压住；是**宿主自己**且我们 `vis=true`
+⇒ 指向 DWM 合成层；`cloak≠0` ⇒ 被 DWM 扣住；`vis=false` ⇒ 显示动作压根没生效。
+
+**怎么验**：装 `HeinrichSetup-1.1.5-dev8.exe` → 重启宿主 → 复发时先看 diag
+行，再看自愈级别与下一键是否恢复。
+
 ## 5. 数据管线
 
 ```

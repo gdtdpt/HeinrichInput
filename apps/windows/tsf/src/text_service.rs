@@ -44,7 +44,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use heinrich_ui::{Dir, Rect};
-use heinrich_win_ui::{Event, Hit, SENTINEL_HEAL_AT};
+use heinrich_win_ui::{Event, Hit};
 use windows::core::{
     implement, ComObjectInterface, IUnknown, Interface, Ref, Result, BOOL, BSTR, GUID,
 };
@@ -955,25 +955,31 @@ impl Core {
             Event::DpiChanged(dpi) => {
                 tsf_debug!("#{} 显示器 DPI 变为 {dpi}，下一个键重新定位", self.seq);
             }
-            // 像素哨兵（D113/D114）：窗口可见但 DWM 没合成。已由窗口内部隐藏，
-            // 60ms 后（下一轮消息循环，跨合成帧）重新显示；这里只留痕——「重建
-            // 后下一键是否恢复」直接看后续采样是否还报警。
+            // 像素哨兵（D113~D115）：窗口在 Win32 层可见，屏幕上那块却不是我们。
+            // 这里只留痕 + 分诊：`level` 说明自愈到第几级，`diag` 说明现场谁占着那块屏。
             Event::SentinelMiss {
                 miss,
                 expected,
                 actual,
-                healed,
+                level,
+                diag,
             } => {
-                if healed {
-                    tsf_error!(
-                        "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}（连续 {miss} 次不符），已隐藏，60ms 后重新显示（跨帧重建）",
-                        self.seq
-                    );
-                } else {
-                    tsf_info!(
-                        "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}（{miss}/{SENTINEL_HEAL_AT}）",
-                        self.seq
-                    );
+                let line = format!(
+                    "#{} 候选窗哨兵：屏幕实测 RGB {actual:?} ≠ 应为 {expected:?}\
+                     （miss={miss}）| 我们 vis={} cloak={} | 采样点命中 pid={} cls={} | \
+                     z序上方 pid={} cls={}",
+                    self.seq,
+                    diag.visible,
+                    diag.cloaked,
+                    diag.hit_pid,
+                    class_str(&diag.hit_class),
+                    diag.prev_pid,
+                    class_str(&diag.prev_class),
+                );
+                match level {
+                    0 => tsf_info!("{line}"),
+                    1 => tsf_error!("{line} → 1 级自愈：隐藏 + 60ms 跨帧重显示"),
+                    _ => tsf_error!("{line} → 2 级自愈：销毁重建窗口"),
                 }
             }
         }
@@ -1129,6 +1135,16 @@ impl Default for TextService {
 /// 修饰键是否按下。`GetKeyState` 最高位为 1 表示当前按下。
 fn key_down(vk: u16) -> bool {
     unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+/// 哨兵诊断里的定长类名 → 可打印字符串（NUL 截断）。
+fn class_str(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        "-".to_string()
+    } else {
+        String::from_utf16_lossy(&buf[..end])
+    }
 }
 
 /// 鼠标指针是不是就在这个矩形附近（[`CLICK_NEAR`] 之内）。
