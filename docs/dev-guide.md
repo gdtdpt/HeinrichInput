@@ -2663,6 +2663,10 @@ I #1 候选窗哨兵：屏幕实测 RGB [31,31,31] ≠ 应为 [255,255,255]（mi
 **怎么验**：装 `HeinrichSetup-1.1.5-dev8.exe` → 重启宿主 → 复发时先看 diag
 行，再看自愈级别与下一键是否恢复。
 
+**→ dev8 真机验证通过**：候选窗故障复发时日志出现带 diag 的报警行，随后自愈
+分级生效、下一键起恢复。开发者已确认该修复有效，与 composition 修复一并进位
+1.1.6 发布。
+
 ### 4.43 dev9：composition 生命周期按 WPF 可识别的方式维护（D116，1.1.5-dev9）
 
 PyTools2 用 WPF `TextCompositionManager` 的 `Start / Update / Input` 判断预输入状态。
@@ -2685,6 +2689,10 @@ PyTools2 用 WPF `TextCompositionManager` 的 `Start / Update / Input` 判断预
 `--probe`，对亨利打 `imya` 应看到 `start comp=''` → `update comp='i'` → `'im'` →
 `'imy'` → `'imya'`；编码期间应 0 次实时过滤，空格后 1 次最终文本过滤；英文模式
 仍即时过滤。TSF 日志应出现「已建立空组合串，等待下一次会话写入」。
+
+**→ dev9 真机验证通过**（2026-12-07）：PyTools2 `--probe` 序列出现可识别的
+Start → Update 序列，**PyTools 无法判断是否在预输入的问题已修复**；编码期间
+不再触发实时过滤。与候选窗修复一并进位 1.1.6 发布。
 
 ## 5. 数据管线
 
