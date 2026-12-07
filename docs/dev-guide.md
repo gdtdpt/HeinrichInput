@@ -164,18 +164,26 @@ OnKeyDown ─────┘                            └→ 其余  → 返�
 
 | 动作 | 时机 | 会话里做什么 |
 |---|---|---|
-| `Show(text)` | 每次缓冲变化（加字母、退格） | 有组合串就改内容；没有就 `StartComposition` 后写入；`text` 为空则结束并抹掉 |
+| `Start` | 首个字母，且当前没有组合串 | 清选区后 `StartComposition`；**只建立空组合串，不写文字** |
+| `Show(text)` | 每次缓冲变化（加字母、退格） | 有组合串就改内容；`text` 为空则结束并抹掉 |
 | `Finish(Some(t))` | 空格 / 回车提交、单击 Shift 切英文（D41） | 内容换成 `t`（符号 / 原样字母 / 编码字母）→ 光标收到末尾 → `EndComposition`，文字留下 |
 | `Finish(None)` | Esc、方向键、失焦、切窗口 | 内容抹成空 → `EndComposition` |
 
-三条硬约束（都来自 TSF 的语义，不是我们的选择）：
+四条硬约束（都来自 TSF / 宿主语义，不是我们的选择）：
 
 1. **`StartComposition` 要一个空 range。** 流程必须「清选区 → 起组合串 → 再往组合串的
    range 里写」。反过来组合串起点会落在文字末尾，覆盖不到 preedit，之后 `SetText` 改的
    内容看不见。
-2. **`EndComposition` 不删文字**，它只把这段文字「转正」。取消必须先把内容写成空串。
-3. **写文档只能在 `DoEditSession(ec)` 里**，且必须先 `SetSelection` 把光标收到 preedit
-   末尾，否则看起来像「字往左边长」。
+2. **建立与写入必须跨两个编辑会话（D116）。** 首键走 `Start` → `Show`，让宿主在两次
+   会话之间看到空 composition；把 `StartComposition + SetText + Collapse` 塞在同一拍，
+   WPF 这类宿主在锁释放后统一处理，只能把它当成一次普通文本插入，
+   `TextCompositionManager` 收不到可用的 Start → Update 序列。
+3. **`ITfComposition::GetRange()` 是覆盖范围，不是光标。** 写完不能在这个 range 上调
+   `Collapse(TF_ANCHOR_END)`，否则 composition 变成零宽；光标另取 `clone()` 收拢后再
+   `SetSelection`。
+4. **`EndComposition` 不删文字**，它只把这段文字「转正」。取消必须先把内容写成空串。
+   写文档只能在 `DoEditSession(ec)` 里；`SetSelection` 仍要在写入后做，否则看起来像
+   「字往左边长」。
 
 组合串也可能被**别人**终止（宿主换焦点、文档关闭、另一个 TIP 抢走）。这时 TSF 通过
 `ITfCompositionSink::OnCompositionTerminated(ecwrite, comp)` 通知我们，我们趁 `ecwrite`
@@ -2654,6 +2662,29 @@ I #1 候选窗哨兵：屏幕实测 RGB [31,31,31] ≠ 应为 [255,255,255]（mi
 
 **怎么验**：装 `HeinrichSetup-1.1.5-dev8.exe` → 重启宿主 → 复发时先看 diag
 行，再看自愈级别与下一键是否恢复。
+
+### 4.43 dev9：composition 生命周期按 WPF 可识别的方式维护（D116，1.1.5-dev9）
+
+PyTools2 用 WPF `TextCompositionManager` 的 `Start / Update / Input` 判断预输入状态。
+实测亨利只有 `start text='i' → input text='i'`（与英文打字不可区分），微软五笔则有
+`update comp='i' → 'im' → …`。TSF 日志证明亨利确实调用了 `StartComposition`，因此
+问题不是「没有 composition」，而是宿主没有收到可识别的 composition 更新序列。
+
+`preedit.rs` 的两处改动：
+
+1. `sync_goals` 把首键拆成 `Goal::Start` + `Goal::Show(text)` 两个独立的
+   `TF_ES_SYNC` 会话；后续按键只有 `Goal::Show`。WPF 在 TSF 锁释放后统一重放
+   composition 事件，两个会话给它提供了「先建立、后更新」的观察点。
+2. `write_text` 不再 `Collapse` 组合串 range。光标用 `set_caret_after` 另取
+   `range.clone()` 收拢到末尾；降级插入路径仍收拢自己的选区 range。
+
+三条纯逻辑单测钉住会话序列。display attribute 这版**不追加**：它影响语义标记和
+渲染，不是 `TextInputStart/Update` 是否产生的前提。
+
+**怎么验**：装 `HeinrichSetup-1.1.5-dev9.exe` → 重启 PyTools2 与宿主 → 跑
+`--probe`，对亨利打 `imya` 应看到 `start comp=''` → `update comp='i'` → `'im'` →
+`'imy'` → `'imya'`；编码期间应 0 次实时过滤，空格后 1 次最终文本过滤；英文模式
+仍即时过滤。TSF 日志应出现「已建立空组合串，等待下一次会话写入」。
 
 ## 5. 数据管线
 

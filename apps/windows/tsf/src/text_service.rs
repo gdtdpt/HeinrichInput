@@ -72,7 +72,7 @@ use crate::keycap;
 use crate::keys::{self, Action, Mode, Mods, ShiftTap};
 use crate::langbar;
 use crate::notify;
-use crate::preedit::{CompSlot, Goal, PreeditSession};
+use crate::preedit::{sync_goals, CompSlot, Goal, PreeditSession};
 
 /// 实例序号，只用于日志区分「第几个宿主进程里的实例」。
 static INSTANCE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -986,9 +986,15 @@ impl Core {
     }
 
     /// 让组合串显示当前缓冲（缓冲空则结束组合串）。
+    ///
+    /// 首次进入组合态时，`Start` 与首次写入必须分成两个独立的编辑会话（D116），
+    /// 让宿主能在两者之间看到空的 composition；后续按键只更新内容。
     fn sync_preedit(&self, context: &ITfContext) {
         let text = self.buffer.borrow().clone();
-        self.run_preedit(context, Goal::Show(text));
+        let has_composition = self.comp.borrow().is_some();
+        for goal in sync_goals(&text, has_composition) {
+            self.run_preedit(context, goal);
+        }
     }
 
     /// 把缓冲提交上屏（空格 / 回车）。
@@ -1084,7 +1090,7 @@ impl Core {
     fn run_preedit(&self, context: &ITfContext, goal: Goal) {
         // 只在「正在显示组合串」时记住 context：失焦时要用它把残留撤掉。
         // `Finish` 之后组合串已经没了，不需要再记。
-        if matches!(goal, Goal::Show(_)) {
+        if matches!(goal, Goal::Start | Goal::Show(_)) {
             *self.active_ctx.borrow_mut() = Some(context.clone());
         }
 
