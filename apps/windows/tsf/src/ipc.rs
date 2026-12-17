@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
@@ -63,6 +63,11 @@ const GREET_BUDGET: Duration = Duration::from_millis(3000);
 
 /// 后台线程轮询间隔。
 const WORKER_TICK: Duration = Duration::from_millis(200);
+
+/// A 方案（D117）：未就绪时的提交暂存超时。冷启动实测 416~43 ms，800 ms 留足余量。
+/// 超时后不清缓冲、不吐字母，改由 UI 显示红边停留态，交还用户决策（Shift 原码上屏 /
+/// 切输入法重启）。
+pub const PENDING_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// 拉起 server 的最小间隔。防止「server 起不来」时每个 tick 都去 CreateProcess。
 const SPAWN_BACKOFF: Duration = Duration::from_secs(5);
@@ -152,6 +157,81 @@ static RECORDS_DROPPED: AtomicU32 = AtomicU32::new(0);
 /// 重连通知窗口（D101）：message-only，归 TSF UI 线程所有。
 /// `None` = 没有活跃的输入会话注册过窗口，后台线程不必投递。
 static NOTIFY_HWND: Mutex<Option<isize>> = Mutex::new(None);
+
+/// A 方案（D117）：待确认提交的到期时刻（单调时钟 `Instant` 的 millis 快照）。
+/// `0` = 没有 pending。后台 worker 每 tick 比对，过期就投一条超时消息给 UI 线程。
+/// 用毫秒数而非 `Instant` 本身：跨线程读一个原子 u64 比锁一个 `Instant` 便宜，
+/// 且 800 ms 的尺度上毫秒精度完全够。
+static PENDING_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+/// 时间基准。第一次 arm 时钉死，之后所有 deadline 都相对它——单调递增，
+/// 不受系统时钟调整影响。
+static PENDING_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// 同一段 pending 只投一次超时消息（worker 每 200 ms 跑一次，不去重会刷屏）。
+static PENDING_TIMEOUT_POSTED: AtomicBool = AtomicBool::new(false);
+
+fn pending_now_ms() -> u64 {
+    let epoch = PENDING_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
+
+/// 建立/续期一段待确认提交。`timeout` 从**此刻**重新计时。
+pub fn arm_pending(timeout: Duration) {
+    PENDING_TIMEOUT_POSTED.store(false, Ordering::Relaxed);
+    PENDING_DEADLINE_MS.store(
+        pending_now_ms() + timeout.as_millis() as u64,
+        Ordering::Relaxed,
+    );
+}
+
+/// 取消待确认提交（结算、Esc、失焦、切窗口都会调）。
+pub fn disarm_pending() {
+    PENDING_DEADLINE_MS.store(0, Ordering::Relaxed);
+    PENDING_TIMEOUT_POSTED.store(false, Ordering::Relaxed);
+}
+
+/// 当前 pending 已等待多久。无 pending（deadline=0）返回 `Duration::MAX`——
+/// 调用方只会在确认有 pending 时用这个值。
+pub fn pending_elapsed() -> Duration {
+    let deadline = PENDING_DEADLINE_MS.load(Ordering::Relaxed);
+    if deadline == 0 {
+        return Duration::MAX;
+    }
+    let now = pending_now_ms();
+    let armed_at = deadline.saturating_sub(PENDING_TIMEOUT.as_millis() as u64);
+    Duration::from_millis(now.saturating_sub(armed_at))
+}
+
+/// 到期判据（纯函数，便于单测）：`deadline == 0` 是「无 pending」哨兵，永不触发；
+/// 否则当前时间到达即到期。`>=` 保证 arm 一个 0 超时的 deadline 当拍就算到。
+fn pending_due(deadline_ms: u64, now_ms: u64) -> bool {
+    deadline_ms != 0 && now_ms >= deadline_ms
+}
+
+/// worker 每 tick 调一次：pending 到期就投一条超时消息给 UI 线程（只投一次）。
+fn check_pending_timeout() {
+    let deadline = PENDING_DEADLINE_MS.load(Ordering::Relaxed);
+    if !pending_due(deadline, pending_now_ms()) {
+        return;
+    }
+    if !PENDING_TIMEOUT_POSTED.swap(true, Ordering::Relaxed) {
+        notify_pending_timeout();
+    }
+}
+
+/// 后台线程 → TSF UI 线程：「待确认提交超时，切红边停留态」。
+fn notify_pending_timeout() {
+    let Some(hwnd) = NOTIFY_HWND.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut core::ffi::c_void)),
+            crate::notify::WM_APP_PENDING_TIMEOUT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
 
 /// 注册/注销重连通知窗口（D101）。`hwnd` 传 0 表示注销。
 ///
@@ -535,6 +615,9 @@ fn worker() {
         flush_pending_mode();
         // 连上之后同 tick 就试着补发：server 刚起来时那批积压最该尽快落地。
         flush_pending_records();
+        // D117：待确认提交的超时兜底。触发源是 worker 自己的 200 ms tick——
+        // 不依赖用户再按一个键（五笔短码打完就停手，没有「下一个事件」可用）。
+        check_pending_timeout();
         std::thread::sleep(WORKER_TICK + extra);
     }
 }
@@ -1007,6 +1090,34 @@ mod tests {
         if let Ok(mut g) = CACHE.lock() {
             *g = None;
         }
+        disarm_pending();
+    }
+
+    /// D117：到期判据的边界——0 是「无 pending」哨兵永不触发，到达即触发。
+    #[test]
+    fn pending_due_boundary() {
+        assert!(!pending_due(0, 999), "no pending 哨兵");
+        assert!(!pending_due(800, 799), "没到点");
+        assert!(pending_due(800, 800), "正好到点");
+        assert!(pending_due(800, 801), "过点");
+    }
+
+    /// D117：arm 落一个未来 deadline，disarm 归零并清掉去重标志。
+    #[test]
+    fn arm_and_disarm_pending() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        disarm_pending();
+        assert_eq!(PENDING_DEADLINE_MS.load(Ordering::Relaxed), 0);
+
+        arm_pending(PENDING_TIMEOUT);
+        let dl = PENDING_DEADLINE_MS.load(Ordering::Relaxed);
+        assert!(dl > pending_now_ms(), "arm 的 deadline 落在未来");
+        assert!(!PENDING_TIMEOUT_POSTED.load(Ordering::Relaxed));
+
+        PENDING_TIMEOUT_POSTED.store(true, Ordering::Relaxed);
+        disarm_pending();
+        assert_eq!(PENDING_DEADLINE_MS.load(Ordering::Relaxed), 0);
+        assert!(!PENDING_TIMEOUT_POSTED.load(Ordering::Relaxed));
     }
 
     /// D63：只有「管道都没连上」才拉起 server。被 `Bye` 拒绝时拉起一百次

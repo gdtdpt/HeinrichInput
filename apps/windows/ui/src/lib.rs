@@ -113,6 +113,22 @@ pub const SENTINEL_RESHOW_DELAY_MS: u32 = 60;
 /// 哨兵延迟重显示用的定时器 id（仅此一个定时器，独占无冲突）。
 const TIMER_SENTINEL_SHOW: usize = 1;
 
+/// 候选窗的**临时视觉态**（D117）。只影响绘制配色，不改布局、不进命中测试。
+///
+/// `Present`/`Timeout` 是 A 方案的两种「server 还没好」状态：前者半透明表示
+/// 「正在等」，后者红边加粗表示「超时了，请你决定」。用完必须调
+/// [`CandidateWindow::set_visual`] 回到 `Normal`，否则下一批真候选也会带上颜色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Visual {
+    /// 常态：用调用方给的 theme 原样画。
+    #[default]
+    Normal,
+    /// 等待态：背景半透明（alpha 压到约 0.72），文字保持清晰。
+    Pending,
+    /// 超时态：不透明背景 + 红色加粗边框，停留等用户决策。
+    PendingTimeout,
+}
+
 /// 哨兵报警时顺手采集的现场：**谁占着我们该占的那块屏**。
 ///
 /// D113 只报了「像素不对」，D114 的重建又整轮无效，等于知道坏却不知道坏在哪
@@ -235,6 +251,10 @@ struct State {
     /// 本次故障已升到第几级自愈（D115）。1 = 跨帧重显示试过了，2 及以上 = 销毁重建。
     /// 采样恢复正常即归零。
     heal_level: Cell<u8>,
+    /// 当前临时视觉态（D117）。`Normal` 之外画半透明/红边，且**关闭像素哨兵**：
+    /// 这些状态本来就是「窗口在、但配色特殊」，实拍会读到半透明混合色，和
+    /// `theme.background` 的纯色差很远，误判成 DWM 不合成而去自愈重建。
+    visual: Cell<Visual>,
 }
 
 impl CandidateWindow {
@@ -252,6 +272,7 @@ impl CandidateWindow {
             pending_reshow: Cell::new(false),
             last_at: Cell::new((0, 0)),
             heal_level: Cell::new(0),
+            visual: Cell::new(Visual::Normal),
         });
 
         let hwnd = unsafe { create_window(&*state as *const State) }?;
@@ -275,6 +296,17 @@ impl CandidateWindow {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.state.theme = theme;
+    }
+
+    /// 设置临时视觉态（D117）。`Normal` 之外画半透明/红边，并暂停像素哨兵。
+    /// **不是** thrice-safe：只在 TSF UI 线程（拥有本窗口的线程）上调用。
+    pub fn set_visual(&mut self, visual: Visual) {
+        self.state.visual.set(visual);
+    }
+
+    /// 当前视觉态。
+    pub fn visual(&self) -> Visual {
+        self.state.visual.get()
     }
 
     /// 量文字 + 算布局，但不显示。
@@ -375,7 +407,15 @@ impl CandidateWindow {
         // D113 像素哨兵：趁本窗还带着**上一键**的内容挂在屏幕上，先实拍一眼。
         // 此时窗口已上屏数百毫秒，DWM 早就合成完了——「不可见故障」的窗口在
         // 这一刻读回来的就是别的东西。等这次 show 之后再判（重建要叠在新内容上）。
-        let sample = self.sentinel_sample();
+        //
+        // D117：临时视觉态（半透明/红边）期间跳过——这几种状态本就是「窗口在、
+        // 配色特殊」，实拍读回的是混合色，和 `theme.background` 差很远，会被误判成
+        // DWM 不合成、触发自愈重建，把我们的等待态窗口换掉。
+        let sample = if self.state.visual.get() == Visual::Normal {
+            self.sentinel_sample()
+        } else {
+            None
+        };
 
         self.present(prepared, at)?;
         self.state.last_at.set(at);
@@ -398,9 +438,28 @@ impl CandidateWindow {
 
     /// 把当前内容画到屏幕上（重画 → ULW → 显示）。`show` 与销毁重建共用。
     fn present(&mut self, prepared: &Prepared, at: (i32, i32)) -> Result<()> {
+        // D117：临时视觉态只改配色、不碰布局。用一份局部 theme 画完即弃——
+        // 绝不写回 `state.theme`，否则回到 Normal 后真候选会残留半透明/红边。
+        let visual_theme = match self.state.visual.get() {
+            Visual::Normal => None,
+            Visual::Pending => {
+                let mut t = self.state.theme;
+                // 背景压到约 0.72，文字/高亮色不变（保持清晰可读）。
+                t.background[3] = 0.72;
+                Some(t)
+            }
+            Visual::PendingTimeout => {
+                let mut t = self.state.theme;
+                t.border = [0.86, 0.20, 0.20, 1.0]; // 红
+                t.border_width = 2.5; // 常态 1.0，明显加粗才看得出「出事了」
+                Some(t)
+            }
+        };
+        let draw_theme = visual_theme.as_ref().unwrap_or(&self.state.theme);
+
         // 设备丢失时重画一次就够了：`draw` 已经把 surface 扔了，第二次会重建。
-        if !self.state.renderer.draw(prepared, &self.state.theme)? {
-            self.state.renderer.draw(prepared, &self.state.theme)?;
+        if !self.state.renderer.draw(prepared, draw_theme)? {
+            self.state.renderer.draw(prepared, draw_theme)?;
         }
 
         let hdc = self

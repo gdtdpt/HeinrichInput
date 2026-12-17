@@ -23,7 +23,7 @@
 //! 不返回错误，调用方不需要处理「窗口挂了」这种分支。
 
 use heinrich_ui::{place, Dir, Pager, Rect};
-use heinrich_win_ui::{work_area_at, CandidateWindow, Candidates, Event, Theme};
+use heinrich_win_ui::{work_area_at, CandidateWindow, Candidates, Event, Theme, Visual};
 
 /// 一页显示几条。
 ///
@@ -230,7 +230,69 @@ impl Cands {
 
     pub fn hide(&mut self) {
         if let Some(win) = self.window.as_mut() {
+            // 隐藏前一律回常态，免得下次真候选沿用半透明/红边。
+            if win.visual() != Visual::Normal {
+                win.set_visual(Visual::Normal);
+            }
             win.hide();
+        }
+    }
+
+    /// D117：未就绪期间显示一个「编码占位窗」——文字=当前编码，视觉态由
+    /// `timed_out` 决定（等待=半透明，超时=红边停留）。
+    ///
+    /// 它**只借用窗口画一帧**，不写 `words`/`pager`：`page_len()` 仍为 0（数字键
+    /// 不当成选词）、`current()` 仍为 None（连上后 resolve 会去查真词而不是取到
+    /// 这串编码）。占位窗的位置用首键前量到的 `caret`（`prewarm`）或现场量到的值。
+    pub fn show_pending(&mut self, code: &str, caret: Rect, timed_out: bool) {
+        if code.is_empty() || !self.ensure_window() {
+            return;
+        }
+        let Some(mut win) = self.window.take() else {
+            return;
+        };
+        let texts = [code.to_string()];
+        let hints: [String; 0] = [];
+        let hint_ats: [u8; 0] = [];
+        let emojis: [bool; 0] = [];
+        let anchor = (caret.x as i32, caret.bottom() as i32);
+        // highlight 越界 → layout.items.get 取不到 → 不画高亮底：编码文字是
+        // 「等待中的提示」，不是一条被选中的候选。
+        let prepared = win.prepare(&Candidates {
+            texts: &texts,
+            hints: &hints,
+            hint_ats: &hint_ats,
+            is_emoji: &emojis,
+            page: 0,
+            page_size: 1,
+            highlight: usize::MAX,
+            split: 1,
+            anchor,
+        });
+        win.set_visual(if timed_out {
+            Visual::PendingTimeout
+        } else {
+            Visual::Pending
+        });
+        match prepared {
+            Ok(prepared) => {
+                let gap = CARET_GAP * prepared.dpi_scale;
+                let placed = place(caret, prepared.layout.size, work_area_at(anchor), gap);
+                if let Err(e) = win.show(&prepared, (placed.rect.x as i32, placed.rect.y as i32)) {
+                    tsf_error!("#{} 占位窗显示失败：{e}", self.seq);
+                }
+            }
+            Err(e) => tsf_error!("#{} 占位窗布局失败：{e}", self.seq),
+        }
+        self.window = Some(win);
+    }
+
+    /// D117：把窗口从临时视觉态恢复为常态。真候选到来 / 提交 / 取消都会调。
+    pub fn reset_visual(&mut self) {
+        if let Some(win) = self.window.as_mut() {
+            if win.visual() != Visual::Normal {
+                win.set_visual(Visual::Normal);
+            }
         }
     }
 
@@ -269,6 +331,11 @@ impl Cands {
         let Some(mut win) = self.window.take() else {
             return;
         };
+        // 真候选一律常态：占位视觉是「这一帧临时借窗」，画真内容前必须恢复，
+        // 否则连上后换成真候选仍带半透明/红边（D117）。
+        if win.visual() != Visual::Normal {
+            win.set_visual(Visual::Normal);
+        }
 
         let anchor = (caret.x as i32, caret.bottom() as i32);
         let prepared = win.prepare(&Candidates {

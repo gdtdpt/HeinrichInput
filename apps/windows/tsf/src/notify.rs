@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | [`WM_APP_RECONNECTED`] | 后台 IPC 线程 | 它不拥有 UI，不能碰候选窗 |
 //! | [`WM_APP_RECHECK_CARET`] | UI 线程自己 | 按键那一刻宿主的排版还没落定（D104） |
+//! | [`WM_APP_PENDING_TIMEOUT`] | 后台 IPC 线程 | 待确认提交超时（D117），切红边停留态要碰候选窗 |
 //!
 //! 复量不再「量到不同的值就挪窗」（D105）：它也要过 `gate` 那道闸门，否则被拒的
 //! 错值会在下一轮消息里被原样捡回来——D105 的现场就是这样，复量两次数值一模一样。
@@ -42,6 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_APP_RECONNECTED: u32 = WM_APP + 1;
 /// UI 线程 → 自己：「闸门没收下这次量到的位置，下一轮消息里再量一次」（D104/D105）。
 pub const WM_APP_RECHECK_CARET: u32 = WM_APP + 2;
+/// 后台线程 → TSF UI 线程：「待确认提交超时，切红边停留态」（D117）。
+pub const WM_APP_PENDING_TIMEOUT: u32 = WM_APP + 3;
 
 const CLASS_NAME: PCWSTR = w!("HeinrichNotifyV1");
 
@@ -160,6 +163,10 @@ unsafe extern "system" fn notify_wndproc(
         }
         WM_APP_RECHECK_CARET => {
             with_core(hwnd, |core| core.on_recheck_caret());
+            LRESULT(0)
+        }
+        WM_APP_PENDING_TIMEOUT => {
+            with_core(hwnd, |core| core.on_pending_timeout());
             LRESULT(0)
         }
         WM_NCDESTROY => {

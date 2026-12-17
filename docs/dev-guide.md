@@ -2694,6 +2694,53 @@ PyTools2 用 WPF `TextCompositionManager` 的 `Start / Update / Input` 判断预
 Start → Update 序列，**PyTools 无法判断是否在预输入的问题已修复**；编码期间
 不再触发实时过滤。与候选窗修复一并进位 1.1.6 发布。
 
+### 4.44 dev10：未就绪时的提交延迟结算（D117，1.1.5-dev10）
+
+**病根**（A 问题）：D18 让按键不等 IPC，D27 让未就绪时的提交把编码**原样吐成英文字母**
+（`server 不可用（im），原样上屏`）。真机两次毫秒级现场：12-16 `08:35:42.561 降级 →
+42.575 连上`、12-17 `10:10:25.087 降级 → 25.130 连上`。吐字不可逆（得退格重来），
+暂存却可逆。D101 的重连补弹救不了它——提交时 `commit()` 已经 `clear_buffer()`，
+`on_reconnected` 的门槛①（buffer 非空）已不成立。
+
+**三态**（`Core.pending: Option<PendingSubmit>`，实例态）：
+
+| 状态 | 条件 | 行为 |
+|---|---|---|
+| 就绪 | `ipc::is_connected()` | 走原逻辑，一字不改 |
+| 未就绪攒码 | 未连接、无 pending | 字母照进 buffer + 组合串，候选 None 仍保留缓冲 |
+| 待确认提交 | 未连接时按了空格/回车/标点 | 不清 buffer、不原样上屏；意图暂存为 `{kind, code, punct}`，组合串留驻 |
+
+**触发源**：不用定时器、也不用「下一次按键」（五笔短码打完就停手，没有下一个事件
+兜底）。复用 IPC worker 已有的 `WORKER_TICK=200ms`：arm 时记 `PENDING_DEADLINE_MS`，
+每 tick 比对，到期 `PostMessage(WM_APP_PENDING_TIMEOUT)` 给通知窗。这是搭现成循环的
+便车，不新增唤醒、不新增定时器对象。
+
+**结算与逃生**：
+
+- 连上 → `on_reconnected` 先 `settle_pending`：`resolve` 查真词 + `finish` 上屏（占位的
+  半透明窗没写进 `words`，所以 `resolve` 的 `current()` 取不到东西，会走 query）。
+- 超时 → `on_pending_timeout`：切红边停留态，**不结算、不吐字母**，交还用户决策。
+- Shift 切模式 → 现成的 `flush_codes_as_letters` 原码上屏（D41）。
+- Esc / 失焦 / 切窗口 / 切输入法（`OnCompositionTerminated`）/ Deactivate → `clear_pending`。
+- 红边态继续打字（非 Shift/Esc）→ 先 `clear_pending` 保留 buffer，再正常加字母。
+
+**判据优先级**：`settle_decision(has_pending, connected, elapsed)` 抽成纯函数（有单测），
+`connected` 压过超时——超时后 server 又连上，自动恢复真词，不让用户白操作。
+
+**视觉**（`ui` 的 `Visual` + `cand::show_pending`）：等待态背景 alpha 0.72、超时态红边
+加粗；都不画高亮底（编码文字是提示，不是候选）。占位态**暂停像素哨兵**——半透明
+背景实拍是混合色，和 `theme.background` 差很远，会被误判成 DWM 不合成而触发自愈重建。
+真候选到来前 `reset_visual` 回常态。不做 spinner（静态图标信息量低、动画要定时器）、
+不做红色 filter（D2D 无整窗滤镜，逐 brush 混色太脏）。
+
+**范围**：纳入空格/回车提交 + 标点（共用 `resolve` 病根）；不动满码超长原样上屏、
+Shift 切英文吐字母（D41 用户主动）、数字键选词、Esc 取消。
+
+**怎么验**：杀 server → 切输入框立刻打 `imya` + 空格 → 编码先留在组合串 + 半透明
+占位窗，server 连上后自动变「测试」上屏；另测超时路径（server 持续不可用 800ms）
+应转红边停留、不吐字母，Shift 能原码上屏、Esc 能取消。回归：正常打字零延迟、
+已有候选窗时重连不替换（D55）、英文模式即时上屏。
+
 ## 5. 数据管线
 
 ```

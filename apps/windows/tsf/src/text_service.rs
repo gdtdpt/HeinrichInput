@@ -88,6 +88,34 @@ const RECHECK_TOLERANCE: f32 = 4.0;
 /// 指针算进来。
 const CLICK_NEAR: f32 = 60.0;
 
+/// A 方案（D117）的结算判据，抽成纯函数便于穷举。
+///
+/// 输入：提交了没（`has_pending`）、server 连上没（`connected`）、已等待多久（`elapsed`）。
+/// 输出：立即结算（`Settle`）／继续等（`Wait`）／超时转红边停留（`Hold`）。
+///
+/// 注意顺序：`connected` 优先于超时——只要连上了，哪怕刚好到点，也应该结算真词
+/// 而不是甩给红边。这正是「超时后 server 又连上→自动恢复」那条边界。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettleDecision {
+    Settle,
+    Wait,
+    Hold,
+}
+
+fn settle_decision(has_pending: bool, connected: bool, elapsed: Duration) -> SettleDecision {
+    if !has_pending {
+        return SettleDecision::Wait;
+    }
+    if connected {
+        return SettleDecision::Settle;
+    }
+    if elapsed >= crate::ipc::PENDING_TIMEOUT {
+        SettleDecision::Hold
+    } else {
+        SettleDecision::Wait
+    }
+}
+
 /// 一个宿主进程里的一份文本服务实例。
 ///
 /// ## 为什么状态装在 `Rc<Core>` 里，而不是直接放在本结构体上
@@ -184,6 +212,34 @@ pub struct Core {
     last_probe: Cell<Option<(bool, bool, u32)>>,
     /// 上次「图标保单刷新」的时刻（D110）。
     last_icon_refresh: Cell<Option<Instant>>,
+
+    /// A 方案（D117）：server 未就绪期间的**待确认提交**。
+    ///
+    /// `Some` 表示用户按过提交键（空格/回车/标点）但当时连不上 server：编码留在
+    /// `buffer` + 组合串里不丢，提交意图暂存于此。连上后结算（查真词上屏），
+    /// 超时则转红边停留、交还用户决策。和 `buffer` 一样是**实例态**——每个宿主
+    /// 进程一份，绝不进全局静态（预研坑 #5）。
+    pending: RefCell<Option<PendingSubmit>>,
+}
+
+/// 一次待确认提交的意图（D117）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSubmit {
+    /// 提交方式：普通提交（空格/回车）vs 标点。决定结算时 `resolve` 后要不要追加标点。
+    kind: PendingKind,
+    /// 提交那一刻的编码快照。结算用它，不再读 `buffer`（期间可能被 Esc/退格改过，
+    /// 但那些路径都会清 pending，所以两者此刻应一致——留快照是为了语义清晰）。
+    code: String,
+    /// 标点内容（仅 `kind == Punct` 时 Some）。
+    punct: Option<char>,
+    /// 是否已超时转红边。超时后不再重复切视觉态。
+    timed_out: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingKind {
+    Commit,
+    Punct,
 }
 
 /// 把 COM 对象上的字段访问与私有方法调用透到 [`Core`]：`self.buffer`、`self.apply(..)`
@@ -226,6 +282,7 @@ impl Core {
             recheck_pending: Cell::new(false),
             last_probe: Cell::new(None),
             last_icon_refresh: Cell::new(None),
+            pending: RefCell::new(None),
         });
 
         // 候选窗的点击回调。只持有 `Weak` 有两个原因：
@@ -471,7 +528,9 @@ impl Core {
             Mode::Chinese => Mode::English,
             Mode::English => Mode::Chinese,
         };
-        self.mode.set(next);
+        // D117：Shift 是用户主动选的「原码上屏」逃生口。先清 pending（停视觉、
+        // 撤占位窗），buffer 保留给下面的 flush_codes_as_letters 原样写出。
+        self.clear_pending("Shift 切模式");
         // 上报给 server：模式是**全局**状态（D34）。本地先改是为了让本进程立刻生效，
         // 上报走队列——切模式发生在 Shift 松开的那一刻，那是键路径，不能等 IPC。
         ipc::set_mode(next == Mode::Chinese);
@@ -538,18 +597,12 @@ impl Core {
             Action::Buffer(ch) => self.type_letter(context, ch),
             Action::Commit => self.commit(context),
             Action::Punct(p) => {
-                // 标点把「当前编码 + 标点」一起写成最终文字。缓冲为空时只写标点。
-                let code = self.clear_buffer();
-                let mut text = if code.is_empty() {
-                    String::new()
-                } else {
-                    self.resolve(&code)
-                };
-                text.push(p);
-                tsf_info!("#{} 标点 {p}，一次写入 {text:?}", self.seq);
-                self.finish(context, text);
+                // 标点与空格共用提交入口（D117）：未连上同样暂存，不吐字母。
+                tsf_debug!("#{} 标点 {p}", self.seq);
+                self.submit_or_pending(context, PendingKind::Punct, Some(p));
             }
             Action::Cancel => {
+                self.clear_pending("取消");
                 let dropped = self.clear_buffer();
                 tsf_info!("#{} 取消，丢弃编码 {dropped:?}", self.seq);
                 self.abort(context);
@@ -569,6 +622,11 @@ impl Core {
 
     /// 敲一个字母：缓冲 + 组合串 + 候选窗（D37：每个字母都查一次）。
     fn type_letter(&self, context: &ITfContext, ch: char) {
+        // D117 边界②：红边/等待态下继续打字 = 放弃这次待确认提交（停掉哨兵视觉、
+        // 清 pending），但**保留 buffer**——新字母接着原来的编码往后打。
+        if self.pending.borrow().is_some() {
+            self.clear_pending("继续打字");
+        }
         // **首个字母进来之前先量一次光标。**
         //
         // 这时文档还没被我们改过，宿主的排版信息是干净的，`GetTextExt` 一定答得出。
@@ -670,6 +728,15 @@ impl Core {
     /// ③ 拿得到组合串所在的 context：量光标要它，拿不到就不猜位置——与
     ///    `show_candidates` 的「宁可不显示也不乱盖」同一立场。
     pub(crate) fn on_reconnected(&self) {
+        // D117：有 pending 就先结算它——这正是 A 问题的闭环：冷启动暂存的那次
+        // 提交，在 server 连上的这一刻自动查真词上屏，用户不必再按一次空格。
+        if self.pending.borrow().is_some() {
+            if let Some(context) = self.active_ctx.borrow().clone() {
+                tsf_info!("#{} 重连：结算待确认提交", self.seq);
+                self.settle_pending(&context);
+            }
+            return;
+        }
         if self.buffer.borrow().is_empty() {
             return;
         }
@@ -687,6 +754,34 @@ impl Core {
             self.buffer.borrow()
         );
         self.refresh_candidates(&context, None);
+    }
+
+    /// D117：后台 worker 报 pending 到期（经通知窗消息投递到 UI 线程）。
+    ///
+    /// 不结算、不吐字母——只切红边停留态，把决定权交还用户：Shift 原码上屏，
+    /// 或切输入法重启。连上后 server 的通知会走 `on_reconnected` 自动恢复真词。
+    pub(crate) fn on_pending_timeout(&self) {
+        let Some(p) = self.pending.borrow().as_ref().cloned() else {
+            return;
+        };
+        // 判据走同一个纯函数，确保「超时」与「已连上」的优先级只有一处定义。
+        // 走到这里说明 worker 判过到期；server 若恰好同时连上，Settle 也交给
+        // on_reconnected 处理，这里只认 Hold。
+        if p.timed_out
+            || settle_decision(true, ipc::is_connected(), ipc::pending_elapsed())
+                != SettleDecision::Hold
+        {
+            return;
+        }
+        if let Some(p) = self.pending.borrow_mut().as_mut() {
+            p.timed_out = true;
+        }
+        tsf_info!("#{} 待确认提交超时，红边停留，等用户决策", self.seq);
+        if let Some(context) = self.active_ctx.borrow().clone() {
+            if let Some(caret) = self.pending_caret(&context) {
+                self.cands.borrow_mut().show_pending(&p.code, caret, true);
+            }
+        }
     }
 
     /// 让候选窗贴着光标显示。
@@ -999,12 +1094,93 @@ impl Core {
 
     /// 把缓冲提交上屏（空格 / 回车）。
     fn commit(&self, context: &ITfContext) {
-        let code = self.clear_buffer();
+        self.submit_or_pending(context, PendingKind::Commit, None);
+    }
+
+    /// 提交入口（D117）：连得上就照旧解析上屏；连不上就把提交意图**暂存**——
+    /// 编码留在 buffer + 组合串，绝不原样吐字母（那会"像打了英文"，A 问题的病根）。
+    ///
+    /// 暂存后由两条路结算：连上 → [`Self::settle_pending`] 查真词；超时 →
+    /// [`Self::on_pending_timeout`] 切红边停留、交还用户决策。
+    fn submit_or_pending(&self, context: &ITfContext, kind: PendingKind, punct: Option<char>) {
+        let code = self.buffer.borrow().clone();
+        // 标点在空缓冲下是"即时上屏一个标点"，不涉及查询、不必暂存。
         if code.is_empty() {
+            if let Some(p) = punct {
+                self.finish(context, p.to_string());
+            }
             return;
         }
-        let text = self.resolve(&code);
+
+        if ipc::is_connected() {
+            // 就绪：原路径，一字不改。
+            let mut text = self.resolve(&code);
+            if let Some(p) = punct {
+                text.push(p);
+            }
+            self.clear_buffer();
+            self.finish(context, text);
+            return;
+        }
+
+        // 未就绪：暂存提交意图。buffer 不清、组合串留驻。
+        tsf_info!(
+            "#{} server 未就绪，暂存提交（{kind:?}）{code:?}，等待结算",
+            self.seq
+        );
+        *self.pending.borrow_mut() = Some(PendingSubmit {
+            kind,
+            code: code.clone(),
+            punct,
+            timed_out: false,
+        });
+        ipc::arm_pending(crate::ipc::PENDING_TIMEOUT);
+        // 记住 context：结算与超时切视觉都要用它量光标。
+        *self.active_ctx.borrow_mut() = Some(context.clone());
+        // 显示半透明占位窗（编码文字）。量不到光标就只留逻辑 pending。
+        if let Some(caret) = self.pending_caret(context) {
+            self.cands.borrow_mut().show_pending(&code, caret, false);
+        }
+    }
+
+    /// pending 用的光标位置：优先现场量，量不到退回闸门的锚（首键前量过的可信值）。
+    fn pending_caret(&self, context: &ITfContext) -> Option<Rect> {
+        self.caret_rect(context)
+            .map(|m| m.rect)
+            .or_else(|| self.gate.borrow().anchor().map(|a| a.rect))
+    }
+
+    /// 清掉待确认提交（Esc、失焦、切窗口、Deactivate、继续打字都会调）。
+    /// 只清 pending 逻辑与占位窗视觉，**不动 buffer**——"继续打字"要先放弃这次
+    /// 提交意图、再把新字母追加到还在的编码上（D117 边界②）。
+    fn clear_pending(&self, why: &str) {
+        let had = self.pending.borrow_mut().take();
+        if had.is_none() {
+            return;
+        }
+        ipc::disarm_pending();
+        self.cands.borrow_mut().hide(); // hide 内部会 reset visual
+        tsf_info!("#{} 放弃待确认提交（{why}）", self.seq);
+    }
+
+    /// D117：server 连上后结算 pending——查真词替换编码，走正常提交出口。
+    /// 由 [`Core::on_reconnected`] 在 UI 线程调用。
+    fn settle_pending(&self, context: &ITfContext) {
+        let Some(p) = self.pending.borrow_mut().take() else {
+            return;
+        };
+        ipc::disarm_pending();
+        self.cands.borrow_mut().reset_visual();
+        // server 此刻已连上：resolve 能查到真词。占位窗没写进 words，
+        // 所以 resolve 的 current() 取不到东西，会正常走 query。
+        let code = self.buffer.borrow().clone();
+        let mut text = self.resolve(if code.is_empty() { &p.code } else { &code });
+        if let Some(ch) = p.punct {
+            text.push(ch);
+        }
+        self.clear_buffer();
         self.finish(context, text);
+        tsf_info!("#{} 待确认提交已结算（{:?}）", self.seq, p.kind);
     }
 
     /// 这次输入成功结束：关掉候选窗，把文字写进文档。
@@ -1117,6 +1293,7 @@ impl Core {
     ///
     /// 不撤销的话，那串编码字母会留在文档里——用户切回来会看到一个莫名其妙的 `vbg`。
     fn abort_input(&self, why: &str) {
+        self.clear_pending(why);
         let dropped = self.buffer.borrow().clone();
         let ctx = self.active_ctx.borrow_mut().take();
         self.clear_buffer();
@@ -1449,6 +1626,7 @@ impl TextService_Impl {
         if self.notify.borrow_mut().take().is_some() {
             ipc::set_notify_window(0);
         }
+        self.clear_pending("Deactivate");
         self.clear_buffer();
         self.clear_popups();
         *self.comp.borrow_mut() = None;
@@ -1702,6 +1880,8 @@ impl ITfCompositionSink_Impl for TextService_Impl {
                 }
             }
 
+            // D117：组合串被外部终止（切输入法等）也是红边停留态的逃生口。
+            self.clear_pending("组合串被外部终止");
             *self.comp.borrow_mut() = None;
             self.active_ctx.borrow_mut().take();
             let dropped = self.clear_buffer();
@@ -1888,4 +2068,62 @@ fn describe_vk(vk: u16) -> String {
         }
     };
     named.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D117：结算判据的优先级——「已连上」必须压过「已超时」（超时后连上要自动恢复），
+    /// 没 pending 时连上也不该结算。
+    #[test]
+    fn settle_decision_priority() {
+        let timeout = crate::ipc::PENDING_TIMEOUT;
+        // 没有 pending：无论连没连、等多久，都不结算。
+        assert_eq!(settle_decision(false, true, timeout), SettleDecision::Wait);
+        assert_eq!(
+            settle_decision(false, false, timeout * 2),
+            SettleDecision::Wait
+        );
+        // 有 pending + 已连上：优先结算，哪怕已经超时（红边后连上自动恢复）。
+        assert_eq!(
+            settle_decision(true, true, timeout * 2),
+            SettleDecision::Settle
+        );
+        // 有 pending + 未连上 + 未到点：继续等。
+        assert_eq!(
+            settle_decision(true, false, timeout - Duration::from_millis(1)),
+            SettleDecision::Wait
+        );
+        // 有 pending + 未连上 + 到点：转红边停留。
+        assert_eq!(settle_decision(true, false, timeout), SettleDecision::Hold);
+        assert_eq!(
+            settle_decision(true, false, timeout + Duration::from_millis(1)),
+            SettleDecision::Hold
+        );
+    }
+
+    /// D117：提交意图的两条结算分支的数据完整性——标点和普通提交各自带对的字段。
+    #[test]
+    fn pending_submit_carries_intent() {
+        let commit = PendingSubmit {
+            kind: PendingKind::Commit,
+            code: "imya".into(),
+            punct: None,
+            timed_out: false,
+        };
+        assert_eq!(commit.kind, PendingKind::Commit);
+        assert_eq!(commit.code, "imya");
+        assert!(commit.punct.is_none());
+        assert!(!commit.timed_out);
+
+        let punct = PendingSubmit {
+            kind: PendingKind::Punct,
+            code: "hao".into(),
+            punct: Some('，'),
+            timed_out: true,
+        };
+        assert_eq!(punct.punct, Some('，'));
+        assert!(punct.timed_out);
+    }
 }
