@@ -531,6 +531,7 @@ impl Core {
         // D117：Shift 是用户主动选的「原码上屏」逃生口。先清 pending（停视觉、
         // 撤占位窗），buffer 保留给下面的 flush_codes_as_letters 原样写出。
         self.clear_pending("Shift 切模式");
+        self.mode.set(next);
         // 上报给 server：模式是**全局**状态（D34）。本地先改是为了让本进程立刻生效，
         // 上报走队列——切模式发生在 Shift 松开的那一刻，那是键路径，不能等 IPC。
         ipc::set_mode(next == Mode::Chinese);
