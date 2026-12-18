@@ -376,7 +376,24 @@ impl Core {
             page_len: self.cands.borrow().page_len(),
             pinyin: ipc::has_pinyin(),
         };
-        keys::decide(input, vk, self.mods())
+        let mods = self.mods();
+        let action = keys::decide(input, vk, mods);
+        // D61 诊断：Ctrl+Alt+数字不弹键位图时，一次看清判定的全部前置条件。
+        // 只记数字键（0x30..=0x39），平时零开销；两个回调路径都会经过这里。
+        if (0x30..=0x39).contains(&vk) {
+            tsf_debug!(
+                "#{} 数字键判定 vk={vk:#04x} mode={} buf={} page={} mods={}{}{} -> {}",
+                self.seq,
+                if input.mode == Mode::Chinese { "zh" } else { "en" },
+                input.buffer_len,
+                input.page_len,
+                if mods.ctrl { "C" } else { "" },
+                if mods.alt { "A" } else { "" },
+                if mods.shift { "S" } else { "" },
+                action_name(action)
+            );
+        }
+        action
     }
 
     /// 语言栏按钮还在就通知它重取图标（模式变了）。
@@ -1965,11 +1982,17 @@ fn debug_key(seq: u32, kind: &str, vk: u16, lparam: LPARAM, action: Action) {
     // 但对 key-up 它**恒为 1**（因为刚才确实按着），拿它判重复会让每一个
     // up 事件都标上 REPEAT。所以只在 down 类事件上看这一位。
     let repeat = is_down && (lparam.0 >> 30) & 1 == 1;
+    // bit 29 = Alt 上下文位（按着 Alt 时系统置 1）。它与 GetKeyState 同源性不同：
+    // 若这里为 1 而 `modifiers_text()` 没有 A，就是修饰键读错的直接证据；
+    // 若两者都没有，说明这个键压根没带着 Alt 上下文到 TSF。
+    let alt_context = is_down && (lparam.0 >> 29) & 1 == 1;
     tsf_debug!(
-        "#{seq} {kind} vk={vk:#04x} {} {} {} -> {}",
+        "#{seq} {kind} vk={vk:#04x} {0} {1} {2} actx={3} lp=0x{4:x} -> {5}",
         describe_vk(vk),
         modifiers_text(),
         if repeat { "REPEAT" } else { "" },
+        if alt_context { 1 } else { 0 },
+        lparam.0 as usize,
         action_name(action)
     );
 }
