@@ -68,7 +68,6 @@ use crate::cand;
 use crate::caret::{CaretProbe, Measured};
 use crate::gate::Gate;
 use crate::ipc;
-use crate::keycap;
 use crate::keys::{self, Action, Mode, Mods, ShiftTap};
 use crate::langbar;
 use crate::notify;
@@ -191,8 +190,6 @@ pub struct Core {
 
     /// 候选窗 + 这一页的状态。见 [`crate::cand`]。
     cands: Rc<RefCell<cand::Cands>>,
-    /// 码位键位图（§6.7）。懒建、按需弹，与候选窗同生共死。
-    keycaps: RefCell<keycap::KeycapPanel>,
     /// 重连通知窗口（D101）。`Activate` 建、`Deactivate` 销毁；后台 IPC 线程
     /// 重连成功时往它 `PostMessageW`，窗口过程调 [`Core::on_reconnected`]。
     /// `None` = 建窗失败（只记日志，退回「等下一个键重查」的老行为）。
@@ -276,7 +273,7 @@ impl Core {
             comp_sink: RefCell::new(None),
             active_ctx: RefCell::new(None),
             cands: Rc::new(RefCell::new(cand::Cands::new(seq))),
-            keycaps: RefCell::new(keycap::KeycapPanel::new(seq)),
+
             notify: RefCell::new(None),
             gate: RefCell::new(Gate::default()),
             recheck_pending: Cell::new(false),
@@ -376,24 +373,7 @@ impl Core {
             page_len: self.cands.borrow().page_len(),
             pinyin: ipc::has_pinyin(),
         };
-        let mods = self.mods();
-        let action = keys::decide(input, vk, mods);
-        // D61 诊断：Ctrl+Alt+数字不弹键位图时，一次看清判定的全部前置条件。
-        // 只记数字键（0x30..=0x39），平时零开销；两个回调路径都会经过这里。
-        if (0x30..=0x39).contains(&vk) {
-            tsf_debug!(
-                "#{} 数字键判定 vk={vk:#04x} mode={} buf={} page={} mods={}{}{} -> {}",
-                self.seq,
-                if input.mode == Mode::Chinese { "zh" } else { "en" },
-                input.buffer_len,
-                input.page_len,
-                if mods.ctrl { "C" } else { "" },
-                if mods.alt { "A" } else { "" },
-                if mods.shift { "S" } else { "" },
-                action_name(action)
-            );
-        }
-        action
+        keys::decide(input, vk, self.mods())
     }
 
     /// 语言栏按钮还在就通知它重取图标（模式变了）。
@@ -632,7 +612,6 @@ impl Core {
                 self.refresh_candidates(context, None);
             }
             Action::Select(nth) => self.select(context, nth),
-            Action::Keycaps(nth) => self.show_keycaps(nth),
             Action::PagePrev => self.flip_page(Dir::Prev),
             Action::PageNext => self.flip_page(Dir::Next),
         }
@@ -692,10 +671,6 @@ impl Core {
     /// `prewarm`：重画时如果问不到光标（宿主排版脏），用这个位置代替；
     /// 首键时它还兼作闸门的「首键仲裁」证据（见 [`Self::show_candidates`]）。
     fn refresh_candidates(&self, context: &ITfContext, prewarm: Option<Rect>) {
-        // 编码一变，上一张键位图就过期了（它画的是**上一个码**的字根）。
-        // 放在最前面而不是跟着 `clear` 走：新码也查到候选时不会走 `clear`，
-        // 但那张图同样不能留（§6.7 的「换码即关闭」）。
-        self.keycaps.borrow_mut().hide();
         let code = self.buffer.borrow().clone();
         if code.is_empty() {
             self.clear_popups();
@@ -991,45 +966,9 @@ impl Core {
         self.cands.borrow_mut().flip(dir);
     }
 
-    /// 显示本页第 `nth` 条候选的码位键位图（`Ctrl+Shift+N`，§6.7）。
-    ///
-    /// **码的优先级**（见 [`crate::keycap`]）：候选自己的 `code` → 当前缓冲。
-    /// 拼音段能拿到「好 → vbg」这种反查码；五笔段没有码提示，用户手上那串字母
-    /// 本身就是码。
-    fn show_keycaps(&self, nth: usize) {
-        // 一次借用里把三样东西取出来就立刻放开：`keycap.show` 要建窗、要量字，
-        // 期间若还持有 `cands` 的借用，任何一次回调重入都会 panic。
-        let (code, anchor, flipped) = {
-            let c = self.cands.borrow();
-            let Some(anchor) = c.rect() else {
-                tsf_debug!("#{} 候选窗没显示，键位图不弹", self.seq);
-                return;
-            };
-            let code = match c.code_on_page(nth) {
-                Some(code) if !code.is_empty() => code,
-                Some(_) => self.buffer.borrow().clone(),
-                None => {
-                    tsf_debug!("#{} 本页没有第 {} 条", self.seq, nth + 1);
-                    return;
-                }
-            };
-            (code, anchor, c.flipped())
-        };
-        if code.is_empty() {
-            tsf_debug!("#{} 手上没有码，键位图不弹", self.seq);
-            return;
-        }
-        tsf_info!("#{} 键位图：第 {} 条 → {code}", self.seq, nth + 1);
-        self.keycaps.borrow_mut().show(&code, anchor, flipped);
-    }
-
-    /// 候选窗与键位图一起收掉。
-    ///
-    /// 键位图贴在候选窗下沿——候选窗没了它还留着，就是一个飘在屏幕上、
-    /// 与任何东西都对不上的空框。
+    /// 候选窗与它的附属弹层一起收掉。
     fn clear_popups(&self) {
         self.cands.borrow_mut().clear();
-        self.keycaps.borrow_mut().hide();
     }
 
     /// 候选窗报上来的事件。**跑在窗口过程里**，不在任何 TSF 回调栈上。
@@ -2006,7 +1945,6 @@ fn action_name(action: Action) -> &'static str {
         Action::Backspace => "backspace",
         Action::Punct(_) => "punct",
         Action::Select(_) => "select",
-        Action::Keycaps(_) => "keycaps",
         Action::PagePrev => "page-prev",
         Action::PageNext => "page-next",
         Action::Noop => "noop",

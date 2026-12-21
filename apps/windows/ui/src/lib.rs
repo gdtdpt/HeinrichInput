@@ -58,11 +58,9 @@
 //! 由宿主决定（TSF 要求 STA）。`cand-preview.exe` 自己初始化。窗口与所有 D2D/DWrite
 //! 对象都绑定创建它的线程，跨线程使用会出错——TSF 侧只在按键线程用，符合这个前提。
 
-mod keycap_window;
 mod render;
 mod text;
 
-pub use keycap_window::{CapData, KeycapWindow, Keycaps, PreparedKeycaps, KEYCAP_FOOTNOTE};
 pub use render::Theme;
 
 use std::cell::Cell;

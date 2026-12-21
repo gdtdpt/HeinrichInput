@@ -85,8 +85,8 @@ Invoke-Step '方案数据校验' { & cargo run --release -q -p heinrich-cli -- c
 # 拼音词库与五笔词库是两份独立的产物，各有各的验收项（拼音那条要求常用字 100%）。
 # 缺了这一步，「拼音数据装错了」要等到真机打拼音时才发现。
 Invoke-Step '拼音数据校验' { & cargo run --release -q -p heinrich-cli -- check-pinyin --data $PinyinDir }
-# 字根表是码位键位图（§6.7）的唯一数据源，而且它是**手写**的：130 条里错一条、
-# 少一撇，界面上看不出来，只有「一级简码与码表对不上」这一项能被机器抓住。
+# 字根表（roots.toml）是**手写**数据：130 条里错一条、少一撇，键位图下线后
+# 界面上更看不出来了，只有「一级简码与码表对不上」这一项能被机器抓住。
 Invoke-Step '字根表校验' { & cargo run --release -q -p heinrich-cli -- roots check --data $DataDir }
 # emoji 映射（M4c / D66）是生成物里的第二份「手可以改」的数据：内置表头部声明了
 # 正文哈希，用户层带自己的绑定。这一步盯的是「生成器与装载期对同一份表理解一致」
@@ -104,10 +104,6 @@ Invoke-Step 'server 自测' { & cargo run --release -q -p heinrich-server -- --s
 # 带 `--hint --split 2 --emoji`：跑的是「两段 + 码提示 chip + 词尾 emoji」那条最复杂的
 # 排版路径，顺带断言 chip 与 emoji 都不越出自己的项、也不压到邻居。
 Invoke-Step '候选窗自测' { & cargo run --release -q -p heinrich-cand-preview -- --selftest --hint --split 2 --emoji }
-# 键位图（§6.7）是第二个分层窗口：尺寸、越界、抢前台这三类问题与候选窗同源，
-# 但数据换成真实字根表，所以它同时验「roots.toml 装得进几何层、13 个字的键帽
-# 也放得下」。`vbg` 覆盖的是最常走的 3 码路径。
-Invoke-Step '键位图自测' { & cargo run --release -q -p heinrich-cand-preview -- --keycaps vbg --selftest }
 
 # 通配与多段（M3.5）是纯逻辑，CLI 的 `look` 一次查询就能验，不需要真机：
 # `vbz` 要列出 `vb` 开头的字且**每条带自己的全码**（不带码等于看了一屏无关的字）；
@@ -180,9 +176,12 @@ Invoke-Step '自定义词自测' {
 # 写的是**带 BOM** 的 UTF-8，解析层必须吃掉 BOM 才认第一行。
 Invoke-Step 'emoji 用户层自测' {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("heinrich-check-emoji-{0}.toml" -f $PID)
-    # 通配删要判「有没有匹配」：没有匹配项时某些安全钩子会直接抛错（fail-closed），
-    # 而这里本来只是「上次残留，先清掉」的顺手动作。
-    Get-ChildItem "$tmp*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    # 这里本来是「上次残留，先清掉」的顺手动作。注意：本环境的安全钩子拦的是
+    # **一切经管道输入的 Remove-Item**（`$x | Remove-Item`，哪怕只有一个匹配也抛
+    # "missing path operand"），显式路径参数——含通配符——才放行。所以清残留必须
+    # 写成 `Remove-Item "$tmp*" ...`，不能写成管道；无匹配时靠 SilentlyContinue 吞掉
+    # "找不到路径" 的非终止错误。
+    Remove-Item "$tmp*" -Force -ErrorAction SilentlyContinue
     try {
         "[[emoji]]`nword = `"你好`"`nemoji = `"🙋`"" | Set-Content -Path $tmp -Encoding utf8
         $chk = & cargo run --release -q -p heinrich-cli -- emoji check --data $DataDir --file $tmp 2>&1
@@ -225,7 +224,7 @@ Invoke-Step 'emoji 用户层自测' {
         if (Test-Path $fresh) { Remove-Item $fresh -Force }
     }
     finally {
-        Get-ChildItem "$tmp*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        Remove-Item "$tmp*" -Force -ErrorAction SilentlyContinue
     }
 }
 

@@ -172,28 +172,6 @@ impl Cands {
         self.words.get(global).cloned()
     }
 
-    /// 本页第 `i` 条（0 起）的**五笔码**（§6.3 的码提示数据，键位图要用它）。
-    ///
-    /// `Some("")` = 这一条没有码（五笔段的候选就是这样，查询串本身就是码）；
-    /// `None` = 本页没有这一条。
-    pub fn code_on_page(&self, i: usize) -> Option<String> {
-        let global = self.pager.global(i)?;
-        Some(self.codes.get(global).cloned().unwrap_or_default())
-    }
-
-    /// 候选窗**当前**矩形（屏幕坐标）。`None` = 没有窗口。
-    ///
-    /// 键位图贴着它排（§6.7）——贴**光标**会挤在候选窗与正文之间，正好挡住
-    /// 用户正在看的那一行。
-    pub fn rect(&self) -> Option<Rect> {
-        self.rect
-    }
-
-    /// 候选窗是否翻到了光标上方。
-    pub fn flipped(&self) -> bool {
-        self.flipped
-    }
-
     /// 上次显示用的光标矩形。D104 的「晚一轮消息复量」拿它当对照基准。
     pub fn caret(&self) -> Option<Rect> {
         self.caret

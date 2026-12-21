@@ -34,7 +34,6 @@
 //! - [`preedit`]：组合串（显示 / 提交 / 取消）的编辑会话。
 //! - [`caret`]：问光标矩形（`GetTextExt`）的只读会话。
 //! - [`cand`]：候选窗的状态与生命周期（候选集、页码、懒建窗口）。
-//! - [`keycap`]：码位键位图（`Ctrl+Shift+N`）——把一条候选的码摊成键帽。
 //! - [`text_service`]：TSF 接口实现，只做搬运。
 
 #[allow(unused_macros)]
@@ -45,7 +44,6 @@ mod cand;
 mod caret;
 mod gate;
 mod ipc;
-mod keycap;
 mod keys;
 mod langbar;
 mod launch;

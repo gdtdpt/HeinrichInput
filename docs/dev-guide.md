@@ -873,101 +873,17 @@ Get-Process | ForEach-Object { try { if ($_.Modules.ModuleName -contains 'heinri
    真实库里「去」的码表权重比「云」高 0.0638（折合 n≈30 处 5–6 次按键），所以云要到 35 次
    左右才稳定压过 28 次的「去」
 
-### 4.14 码位键位图（M3.4b / D50 / D60 / D61）
+### 4.14 码位键位图（M3.4b / D50 / D60 / D61）——已随 D118 下线
 
-一句话：`Ctrl+Alt+N` 把候选的码**逐位摊成键帽**，每枚写着「这个键上有哪些字根」。
-它回答的是「v 键为什么是 v」，**不回答**「好 这个字怎么拆」——后者被
-`docs/design/probe-report.md` 证伪过（R3）。
+`Ctrl+Alt+N` 的键位图已于 2026-12-21 整体移除（D118）：协议 `Frame::Roots` 帧删除
+（v8→v9，`exchange` 回到纯一问一答）、TSF `Action::Keycaps` 与 `keycap.rs` 删除、
+`heinrich-ui` 键帽几何与 `heinrich-win-ui` `KeycapWindow`/`draw_keycaps` 删除、
+`cand-preview --keycaps` 删除、server 发帧与自测三断言删除。
 
-v1.29 之前每枚键帽底部还有一行「该键的一级简码」（`H`=上、`V`=发），真机一看就废：
-它答的是「这个键单独一按出什么字」，摆在字根正下方只会被读成「这一位取的是上」。
-去掉的不是一条信息，而是一条会被误读的信息（D61）。`roots.toml` 的 `primary` 字段
-仍然保留——`roots check` 第 5 项靠它与码表交叉校验。
-
-## 数据：`data/wubi86/roots.toml`
-
-25 个 `[[key]]`，每键 `key` / `zone` / `mnemonic` / `primary` / `roots` / `variants`。
-
-**口径**（唯一需要人来判断的地方）：按 86 版助记口诀逐键展开，把教材并列的常用偏旁
-（氵 扌 灬 忄 纟 讠 钅 犭）算作主字根，**不把**只在部首补充区（U+2E80–2EFF）和扩展 B 区
-出现的符号算进去——它们在常规字体里要么是豆腐块，要么与常用字撞脸（`𠭍` 长得就像「雯」）。
-含义由助记词承担：`I` 的助记照样写着「水旁兴头小倒立」，人读得懂，机器不需要那个字形。
-结果正好落在公开口径 **130** 条上。
-
-五处校验里只有一处是「正确」而不是「自洽」：`primary` 必须等于码表里的单字母码
-（`v`→发、`b`→了）。其余靠助记人工核对——`roots check` 只能说「没写重复、没漏键」。
-
-```
-cargo run -p heinrich-cli -- roots check     # 五项
-cargo run -p heinrich-cli -- roots vbg       # 逐位展开
-```
-
-## 数据怎么到 DLL（D60）
-
-DLL 只依赖 `windows` + 自有 crate，够不着 `heinrich-scheme` 里的 TOML 解析；而让 DLL
-自己读文件（多一份解析器）或 `include_str!`（数据两份）都不划算。所以：
-
-```
-server: Host::roots_frame()  →  pipe.rs 每条连接第一次 Welcome 之后多发一帧
-DLL   : ipc::exchange() 读到 Roots 就缓存、继续读真正的应答
-```
-
-两个必须记住的点：
-
-1. **它排在 `Welcome` 后面**。客户端握手是「发 Hello、读一帧」，先发字根表会让 `open()`
-   把它当成握手应答（日志里是「握手收到意外应答」）。
-2. **客户端读应答要跳过它**。这是协议里第一条不是应答的帧；不跳的话下一次查询会读到
-   它、再下一次读到上次的候选，整条管道永久错位一帧（而错位的样子是「查询返回了奇怪的
-   东西」，看起来像引擎 bug）。
-
-## 码从哪来（`keycap.rs`）
-
-| 优先级 | 来源 | 场景 |
-|---|---|---|
-| 1 | 候选自己的 `code` | 拼音段的候选带五笔码：打 `hao` 选「好」→ 展开 `v b g` |
-| 2 | 当前缓冲 | 五笔段的候选不带码（`mixed` 只给拼音段发码），而用户手上那串字母就是码 |
-| 3 | 都没有 | 不弹 |
-
-任何一位找不到（`z`、非字母、表里没这个键）就**整体不弹**：半张键位图比没有更容易
-让人误读成「这个码就只有这几位」。
-
-**纯五笔段按 `Ctrl+Alt+2` 与按 `Ctrl+Alt+1` 弹出同一张图，不是 bug**：那一页每条候选的
-`code` 都是空串（server 只给拼音段发码提示），全部回落到同一个编码缓冲，于是每一位展开
-的键帽完全相同；`KeycapPanel::show` 里的 `shown == code` 还会直接把重画也跳掉。要让
-「第 N 条」有区别，前提是那条候选自己有一条码——拼音段有（`好 → vbg`），五笔段就是
-用户手上那串，本来就只有一条（D61 ④）。
-
-## 版式（三轮真机截图调出来的）
-
-| 参数 | 值 | 为什么 |
-|---|---|---|
-| `roots_per_line` | **3** | 两列时 q/n 的八个字根要排四行，键帽变 80×256 的长条；四列又把「雨」「鼎」挤在一起 |
-| `min_cap_width` | **2.2 倍字号** | 3.2 会把内容只有 80px 的键撑成 102px 的空框 |
-| 说明行对齐 | **左对齐到内容区左缘** | 右对齐时第二行看起来像另一段话 |
-| 字根块 | 在 `max_rows` 内**垂直居中** | 留白全压中间让人以为字根没列完 |
-| 主字根 / 变体 | 实色 / 淡一档，分界来自 `main_root_count` | 按索引硬编码会在 G 键（4 主 + 2 变）之外全部着色错误 |
-| 键帽底部 | **不画一级简码**（D61） | 它与「这个字用什么字根」无关，摆在字根下面必然被误读；删掉后键帽高度少一行 |
-
-说明行还要**避头**：逐字量宽断行时标点不能落在行首，否则「——」会被拆到两行。
-
-## 关闭路径（一条都不能漏）
-
-上屏 / Esc / 失焦 / 继续打字 / 换码。前四条走 `Core::clear_popups()`（候选窗与键位图一起
-收），「换码」在 `refresh_candidates` **入口**单独关一次——新码也查到候选时不会走 `clear`，
-但那张图同样过期了。
-
-`show_keycaps` 里还有一个借用纪律：**一次借用里取完 `rect` / `code` / `flipped` 就放开**，
-因为 `keycap.show` 要建窗、要量字，期间若还持着 `cands` 的借用，任何一次重入都会 panic。
-
-## 怎么验
-
-1. `tools\check.ps1` 全绿（含「字根表校验」「server 自测 → 字根表三项」「键位图自测」）
-2. `heinrich-cand-preview.exe --keycaps vbg` / `--keycaps qnk` / `--keycaps vbgu` 看版式
-3. 真机（先重启宿主）：打 `hao` → `Ctrl+Alt+1` 弹「虚」的键帽（码 `hao`，h/a/o 键上的字根）；
-   `vbgu` 平铺四枚；上屏 / Esc / 切窗口 / 再打一个字母四种方式都能关掉；没有候选时按
-   `Ctrl+Alt+1` 放行给宿主。要验「不同候选不同键帽」，走**拼音段**：`'hao` 后按
-   `Ctrl+Alt+1` / `Ctrl+Alt+2`，两条候选各有自己的码，键帽才会不同。顺带确认按
-   `Ctrl+Shift+1` **不弹**（那是 Windows 切换输入法的键，见踩坑 34）
+**保留的部分**：`data/wubi86/roots.toml` 与 `heinrich-cli roots check` / `roots <码>`。
+`roots.toml` 的 `primary`（一级简码）仍参与 `roots check` 第 5 项与码表的交叉校验
+（`v`→发、`b`→了），继续作为数据质量闸。历史设计与验收记录见 PROJECT.md
+决策表 D50 / D60 / D61 与里程碑 M3.4b。
 
 ### 4.15 `z` 通配与段级多段（M3.5 / D62）
 
@@ -3235,7 +3151,7 @@ total = w + g × ln(1 + max(0, n−1)) × 0.5^(Δt/H)
 | M3.2 混输裁决 | ✅ 已验收（`PinyinLexicon` + `core::pinyin::query` 单段判定与折叠 + `rank_inputs` 共用排序；CLI `--pinyin` / `check-pinyin`。判定已在 v1.20 按 D48 反转成五笔优先，见 §4.10） |
 | M3.3 接进 TSF | ✅ 已验收（真机验过 `hao` / 带 `'` 的纯拼音 / `-` `=` 翻页 / 组合态符号不进文档）（协议 v3：`features` / `source` / `primary_len`；`Host::query` 返回 `QueryReply`；DLL 侧 `ipc::Reply` + 能力位驱动 24 码上限（`z` 的归属在 v1.31 由 D62 改为「一律进缓冲」；**v1.64 由 D88 再修**：空缓冲放行必须带能力位判据 `empty && !input.pinyin`，装了拼音时空缓冲的 `z` 也进缓冲——否则 `zhenbang` 的首字母 `z` 上屏、组合串只剩 `henbang`）；`dist\data\pinyin` 由 `build.ps1` 一并拷。**v1.20 追加**：D48 五笔优先 + `'` 强制拼音 + 补段淡一档（`Candidates.split` → `Theme.secondary`）；D49 `-`/`=` 翻页 + 组合态内吞字符键。见 §4.11） |
 | M3.4a 码提示 chip | ✅ 已验收（§6.3 / D51：协议 v4 的 `Entry.code`；`PinyinEntry.wubi` 装载期反查（单字 100% / 词组 58.5%）；`hint.mode` 三档 + `config.toml` 热更新；几何层 `CandidateText.hint` / `ItemBox.hint_rect`，绘制端 `Theme.chip_bg`；`cand-preview --hint`。随验收一并落地 D52（撤销 `Ctrl+Shift+/`）与 D53（Tab 组合态内吞掉）。见 §4.12） |
-| M3.4b 码位键位图 | ✅ **2026-10-22 真机验收通过**（D50 / D60 / D61 / §6.7 / §4.14：`roots.toml` 25 键 130 字根 + `heinrich-cli roots` 五项校验 + 协议 v5 下发 + `KeycapWindow` 点击穿透 + `Ctrl+Alt+1..9` 入口（仅中文模式且候选窗存在时接管；v1.29 由 `Ctrl+Shift` 改过来，且键帽不再画一级简码）。`Ctrl+Shift+/` 入口已按 D52 撤销） |
+| M3.4b 码位键位图 | ✅ **2026-10-22 真机验收通过；已随 D118（1.1.6-dev13）整体下线**（D50 / D60 / D61 / §6.7 / §4.14：`roots.toml` 25 键 130 字根 + `heinrich-cli roots` 五项校验 + 协议 v5 下发 + `KeycapWindow` 点击穿透 + `Ctrl+Alt+1..9` 入口（仅中文模式且候选窗存在时接管；v1.29 由 `Ctrl+Shift` 改过来，且键帽不再画一级简码）。`Ctrl+Shift+/` 入口已按 D52 撤销） |
 | M3.5 `z` 通配 + 段级多段 | ✅ **2026-10-23 真机验收通过**（D62 / D64 / §6.5 / §6.8 / §4.15：`wildcard_stem` + `split_segments`；`z` 从「吃掉不动」改为进缓冲；`MAX_EXTENDED_CODE_LEN = 9`；多段只出词典真词 + 词中 chip（协议 v6 `hint_at`，D64）；多段不记学习分；`heinrich-cli look` 与 `check.ps1` 通配/多段自测；`cand-preview --save-bmp` 无头视觉验收。验收中发现词表缺新词，转 D65 预研——见 §8 后继） |
 | M3.6 自定义词组 | ✅ **已验收（以自测为准，不做真机手测，D75）**（D65 / §6.9 / §4.16：`%APPDATA%\Heinrich\words.tsv` 四列；`Scheme::word_code` 词组取码（与词库 6.1 万条对照一致率 99.96%）；`apply_user_words` 双库全量替换合并；权重取同词长中位数、不置顶；server 走 mtime 节流做 1 秒热重载（**协议仍是 v6**）；CLI `word add/list/rm/import` + `look --words`；`check.ps1` 加「自定义词自测」）。热生效链路已由 M4a 真机经同一份文件覆盖 |
 | M3 总验收 | ✅ **2026-10-23 自动化通过（154 例）**（§4.17：`tests/corpus/mixed.tsv` 分层取样语料 + `tests/mixed_corpus.rs` 四项断言；顺带把 `SEGMENT_LIMIT` 16→32——「悟」在 `wu` 排第 17 让 `wu'ntgg` 出不了窗） |
