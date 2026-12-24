@@ -723,8 +723,16 @@ impl Core {
     pub(crate) fn on_reconnected(&self) {
         // D117：有 pending 就先结算它——这正是 A 问题的闭环：冷启动暂存的那次
         // 提交，在 server 连上的这一刻自动查真词上屏，用户不必再按一次空格。
+        // 借用纪律（D119，2026-12-24 Weixin 冷启动崩溃根因）：edition 2021 里
+        // `if let Some(x) = self.active_ctx.borrow().clone()` 的临时 `Ref`
+        // **活到整个 if-let 结束**。直接套住 settle_pending 的话，settle 走完
+        // 编辑会话（组合串已结束）后，run_preedit 尾部的 `active_ctx.borrow_mut()`
+        // 会撞上还在场的共享借用 → RefCell 已借用 panic；panic 穿出通知窗过程
+        // （extern "system"）→ Rust 直接 abort → 宿主进程消失。所以先把借用
+        // **落地成语句**：clone 出 context、`Ref` 随分号释放，再进结算。
         if self.pending.borrow().is_some() {
-            if let Some(context) = self.active_ctx.borrow().clone() {
+            let context = self.active_ctx.borrow().clone();
+            if let Some(context) = context {
                 tsf_info!("#{} 重连：结算待确认提交", self.seq);
                 self.settle_pending(&context);
             }
@@ -770,7 +778,10 @@ impl Core {
             p.timed_out = true;
         }
         tsf_info!("#{} 待确认提交超时，红边停留，等用户决策", self.seq);
-        if let Some(context) = self.active_ctx.borrow().clone() {
+        // 与 on_reconnected 同一条借用纪律（D119）：clone 先落地、`Ref` 随分号
+        // 释放，不用 if-let 套住含 borrow_mut 的函数调用。
+        let context = self.active_ctx.borrow().clone();
+        if let Some(context) = context {
             if let Some(caret) = self.pending_caret(&context) {
                 self.cands.borrow_mut().show_pending(&p.code, caret, true);
             }

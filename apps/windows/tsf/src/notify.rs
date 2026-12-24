@@ -132,7 +132,12 @@ fn register_class() -> Result<()> {
 }
 
 /// 把消息交给 `Core`。升级失败（实例已销毁）就当没发生——这是**唯一**
-/// 允许的失败方式：窗口过程跨 `extern "system"` 边界，任何 panic 都会带走宿主进程。
+/// 允许的失败方式。
+///
+/// panic 兜底：窗口过程跨 `extern "system"` 边界，panic 穿出去是未定义行为，
+/// Rust 会直接 abort（fastfail）**带走宿主进程**——2026-12-24 Weixin 冷启动
+/// 崩溃就是这么发生的（D119：结算借用延长）。这里与 `text_service::guarded`
+/// 同一立场 catch_unwind：代价是丢一条通知消息，换来宿主必活。
 fn with_core(hwnd: HWND, action: impl FnOnce(&Rc<crate::text_service::Core>)) {
     let ptr =
         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Weak<crate::text_service::Core>;
@@ -142,7 +147,10 @@ fn with_core(hwnd: HWND, action: impl FnOnce(&Rc<crate::text_service::Core>)) {
     let Some(core) = weak.upgrade() else {
         return;
     };
-    action(&core);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&core))) {
+        Ok(()) => {}
+        Err(_) => crate::tsf_error!("通知窗消息处理 panic 被拦截（宿主保住）"),
+    }
 }
 
 unsafe extern "system" fn notify_wndproc(
