@@ -64,6 +64,7 @@ mod text;
 pub use render::Theme;
 
 use std::cell::Cell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Once;
 
@@ -815,8 +816,24 @@ fn class_of(hwnd: HWND) -> [u16; 24] {
     buf
 }
 
+/// 候选窗过程的消息兜底（D120）：panic 跨出 `extern "system"` 直接 abort，
+/// 而本窗口跑在宿主进程里（TSF 注入时）——所以整条分发包一层，panic 一律
+/// 按未处理消息落 `DefWindowProcW`。与 tsf crate 的 `guarded` 同构。
+fn guarded_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    body: impl FnOnce() -> LRESULT,
+) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(v) => v,
+        Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
+    guarded_msg(hwnd, msg, wparam, lparam, || match msg {
         WM_NCCREATE => {
             let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
@@ -882,7 +899,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    })
 }
 
 /// 光标所在显示器的有效 DPI（96 = 100%）。

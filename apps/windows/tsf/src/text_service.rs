@@ -39,7 +39,6 @@
 //! 状态机本身幂等（见 `keys::ShiftTap`），重复回调不会切两次。
 
 use std::cell::{Cell, RefCell};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW};
 use crate::cand;
 use crate::caret::{CaretProbe, Measured};
 use crate::gate::Gate;
+use crate::guarded;
 use crate::ipc;
 use crate::keys::{self, Action, Mode, Mods, ShiftTap};
 use crate::langbar;
@@ -1607,21 +1607,6 @@ impl TextService_Impl {
     }
 }
 
-/// 拦截 panic。
-///
-/// **这一层不是可选的**：`panic = "abort"` 会让宿主进程直接消失；
-/// 即使改成 unwind，panic 跨出 `extern "system"` 边界也是未定义行为，
-/// Rust 会直接 abort。所以每个 COM 方法体都必须包在这里面。
-fn guarded<T>(what: &'static str, fallback: T, body: impl FnOnce() -> T) -> T {
-    match catch_unwind(AssertUnwindSafe(body)) {
-        Ok(v) => v,
-        Err(_) => {
-            tsf_error!("panic 被拦截于 {}，返回降级值", what);
-            fallback
-        }
-    }
-}
-
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
         guarded("Activate", Ok(()), || {
@@ -1644,21 +1629,27 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, dwflags: u32) -> Result<()> {
-        tsf_debug!("#{} ActivateEx flags={dwflags:#x}", self.seq);
-        // Win8+ 走这条；不转调 Activate 会漏掉一次初始化。
-        self.Activate(ptim, tid)
+        guarded("ActivateEx", Ok(()), || {
+            tsf_debug!("#{} ActivateEx flags={dwflags:#x}", self.seq);
+            // Win8+ 走这条；不转调 Activate 会漏掉一次初始化。
+            self.Activate(ptim, tid)
+        })
     }
 }
 
 impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnInitDocumentMgr(&self, pdim: Ref<ITfDocumentMgr>) -> Result<()> {
-        tsf_debug!("#{} OnInitDocumentMgr null={}", self.seq, pdim.is_null());
-        Ok(())
+        guarded("OnInitDocumentMgr", Ok(()), || {
+            tsf_debug!("#{} OnInitDocumentMgr null={}", self.seq, pdim.is_null());
+            Ok(())
+        })
     }
 
     fn OnUninitDocumentMgr(&self, pdim: Ref<ITfDocumentMgr>) -> Result<()> {
-        tsf_debug!("#{} OnUninitDocumentMgr null={}", self.seq, pdim.is_null());
-        Ok(())
+        guarded("OnUninitDocumentMgr", Ok(()), || {
+            tsf_debug!("#{} OnUninitDocumentMgr null={}", self.seq, pdim.is_null());
+            Ok(())
+        })
     }
 
     fn OnSetFocus(
@@ -1666,34 +1657,40 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         pdimfocus: Ref<ITfDocumentMgr>,
         pdimprevfocus: Ref<ITfDocumentMgr>,
     ) -> Result<()> {
-        tsf_debug!(
-            "#{} OnSetFocus focus_null={} prev_null={}",
-            self.seq,
-            pdimfocus.is_null(),
-            pdimprevfocus.is_null()
-        );
-        // 换窗口时撤掉半截输入：不清的话，在 A 窗口敲的 vbg 会跟着跑到 B 窗口，
-        // 用户按空格时莫名其妙多出一个「好」；组合串模式下还会在 A 窗口留下一串
-        // 「vbg」字母——那串字母是真实写进文档的，不撤就在那儿了。
-        self.abort_input("焦点变化");
-        // 语言栏条目存活巡检（D108）：条目被系统摘掉时收不到回调，只能趁焦点
-        // 变化主动问一次。「打开设置 → 改配置 → 关掉设置」回来第一件事就是它。
-        self.probe_langbar("焦点变化");
-        // 图标保单（D110/D111）：系统会把我们的条目从任务栏布局里悄悄拿掉且不发
-        // 任何回调（真机 10-29 08:03 实证），一次强制重建就能救回来。D111 实证
-        // 这条路径在必现场景里不来，主保单在 OnSetThreadFocus（D112）。
-        self.maybe_icon_refresh(ICON_REFRESH_MIN, "焦点变化");
-        Ok(())
+        guarded("ThreadMgrEventSink::OnSetFocus", Ok(()), || {
+            tsf_debug!(
+                "#{} OnSetFocus focus_null={} prev_null={}",
+                self.seq,
+                pdimfocus.is_null(),
+                pdimprevfocus.is_null()
+            );
+            // 换窗口时撤掉半截输入：不清的话，在 A 窗口敲的 vbg 会跟着跑到 B 窗口，
+            // 用户按空格时莫名其妙多出一个「好」；组合串模式下还会在 A 窗口留下一串
+            // 「vbg」字母——那串字母是真实写进文档的，不撤就在那儿了。
+            self.abort_input("焦点变化");
+            // 语言栏条目存活巡检（D108）：条目被系统摘掉时收不到回调，只能趁焦点
+            // 变化主动问一次。「打开设置 → 改配置 → 关掉设置」回来第一件事就是它。
+            self.probe_langbar("焦点变化");
+            // 图标保单（D110/D111）：系统会把我们的条目从任务栏布局里悄悄拿掉且不发
+            // 任何回调（真机 10-29 08:03 实证），一次强制重建就能救回来。D111 实证
+            // 这条路径在必现场景里不来，主保单在 OnSetThreadFocus（D112）。
+            self.maybe_icon_refresh(ICON_REFRESH_MIN, "焦点变化");
+            Ok(())
+        })
     }
 
     fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
-        tsf_debug!("#{} OnPushContext", self.seq);
-        Ok(())
+        guarded("OnPushContext", Ok(()), || {
+            tsf_debug!("#{} OnPushContext", self.seq);
+            Ok(())
+        })
     }
 
     fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
-        tsf_debug!("#{} OnPopContext", self.seq);
-        Ok(())
+        guarded("OnPopContext", Ok(()), || {
+            tsf_debug!("#{} OnPopContext", self.seq);
+            Ok(())
+        })
     }
 }
 
@@ -1704,34 +1701,40 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     ///
     /// 每条都写 info——不管有没有复现，这些行都是「通道到底通不通」的判决证据。
     fn OnSetThreadFocus(&self) -> Result<()> {
-        tsf_info!("#{} OnSetThreadFocus（线程焦点回到本进程）", self.seq);
-        // 巡检 + 强制重建一次：切走的那段时间里条目可能已被系统从布局拿掉，
-        // 回来这一刻是重建的最佳时机（与 Shift 切模式同一条 TF_LBI_ICON 安全路径）。
-        self.probe_langbar("线程焦点");
-        self.maybe_icon_refresh(ICON_REFRESH_FOCUS, "线程焦点");
-        Ok(())
+        guarded("OnSetThreadFocus", Ok(()), || {
+            tsf_info!("#{} OnSetThreadFocus（线程焦点回到本进程）", self.seq);
+            // 巡检 + 强制重建一次：切走的那段时间里条目可能已被系统从布局拿掉，
+            // 回来这一刻是重建的最佳时机（与 Shift 切模式同一条 TF_LBI_ICON 安全路径）。
+            self.probe_langbar("线程焦点");
+            self.maybe_icon_refresh(ICON_REFRESH_FOCUS, "线程焦点");
+            Ok(())
+        })
     }
 
     /// 线程失去 TSF 焦点（宿主让出前台）。只留痕不动作：条目何时被拿掉我们
     /// 说了不算，在这里刷图标多半白刷。
     fn OnKillThreadFocus(&self) -> Result<()> {
-        tsf_info!("#{} OnKillThreadFocus（线程失去焦点）", self.seq);
-        Ok(())
+        guarded("OnKillThreadFocus", Ok(()), || {
+            tsf_info!("#{} OnKillThreadFocus（线程失去焦点）", self.seq);
+            Ok(())
+        })
     }
 }
 
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
-        tsf_debug!(
-            "#{} KeyEventSink::OnSetFocus foreground={}",
-            self.seq,
-            foreground.as_bool()
-        );
-        // 失去前台焦点时撤销组合串，理由同 ThreadMgr 的 OnSetFocus。
-        if !foreground.as_bool() {
-            self.abort_input("失去前台焦点");
-        }
-        Ok(())
+        guarded("KeyEventSink::OnSetFocus", Ok(()), || {
+            tsf_debug!(
+                "#{} KeyEventSink::OnSetFocus foreground={}",
+                self.seq,
+                foreground.as_bool()
+            );
+            // 失去前台焦点时撤销组合串，理由同 ThreadMgr 的 OnSetFocus。
+            if !foreground.as_bool() {
+                self.abort_input("失去前台焦点");
+            }
+            Ok(())
+        })
     }
 
     /// **问句，不碰编码缓冲。** 与 `OnKeyDown` 必须返回同一个判定结果，
@@ -1799,7 +1802,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     }
 
     fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
-        Ok(FALSE)
+        guarded("OnPreservedKey", Ok(FALSE), || Ok(FALSE))
     }
 }
 
@@ -1881,10 +1884,12 @@ impl ITfFunction_Impl for TextService_Impl {
     /// 系统若把这个函数名显示出来（旧版「文本服务和输入语言」的属性对话框会），
     /// 用户看到的应当是「亨利五笔 设置」这样的词，而不是类名。
     fn GetDisplayName(&self) -> Result<BSTR> {
-        Ok(BSTR::from(format!(
-            "{} · 设置",
-            heinrich_tip_id::DISPLAY_NAME
-        )))
+        guarded("ITfFunction::GetDisplayName", Ok(BSTR::new()), || {
+            Ok(BSTR::from(format!(
+                "{} · 设置",
+                heinrich_tip_id::DISPLAY_NAME
+            )))
+        })
     }
 }
 

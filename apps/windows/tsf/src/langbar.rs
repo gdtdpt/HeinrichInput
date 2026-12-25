@@ -73,6 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 
+use crate::guarded;
 use crate::ipc;
 use crate::keys::Mode;
 use crate::launch;
@@ -697,108 +698,126 @@ fn draw_icon(mode: Mode, size: i32) -> Option<HICON> {
 
 impl ITfLangBarItem_Impl for LangBarButton_Impl {
     fn GetInfo(&self, pinfo: *mut TF_LANGBARITEMINFO) -> Result<()> {
-        // info 级（D109）：这一条出现就说明**系统正在重建/重画这一格**，是判断
-        // 「条目还在但没画出来」的时间锚。真机上它每次重建只来几行，不吵。
-        // 巡检自己枚举时也会打进来（`PROBING`），那种不算系统的动作。
-        if !PROBING.with(|p| p.get()) {
-            tsf_info!("语言栏：GetInfo（系统在重建这一条）");
-        }
-        unsafe {
-            *pinfo = item_info();
-        }
-        Ok(())
+        guarded("LangBar::GetInfo", Ok(()), || {
+            // info 级（D109）：这一条出现就说明**系统正在重建/重画这一格**，是判断
+            // 「条目还在但没画出来」的时间锚。真机上它每次重建只来几行，不吵。
+            // 巡检自己枚举时也会打进来（`PROBING`），那种不算系统的动作。
+            if !PROBING.with(|p| p.get()) {
+                tsf_info!("语言栏：GetInfo（系统在重建这一条）");
+            }
+            unsafe {
+                *pinfo = item_info();
+            }
+            Ok(())
+        })
     }
 
     fn GetStatus(&self) -> Result<u32> {
-        let status = self.status.get();
-        tsf_debug!("语言栏：GetStatus → {status:#x}");
-        Ok(status)
+        guarded("LangBar::GetStatus", Ok(0), || {
+            let status = self.status.get();
+            tsf_debug!("语言栏：GetStatus → {status:#x}");
+            Ok(status)
+        })
     }
 
     fn Show(&self, fshow: BOOL) -> Result<()> {
-        self.set_shown(fshow.as_bool());
-        Ok(())
+        guarded("LangBar::Show", Ok(()), || {
+            self.set_shown(fshow.as_bool());
+            Ok(())
+        })
     }
 
     fn GetTooltipString(&self) -> Result<BSTR> {
-        Ok(BSTR::from("亨利五笔 · 左键切换中英，右键打开菜单"))
+        guarded("LangBar::GetTooltipString", Ok(BSTR::new()), || {
+            Ok(BSTR::from("亨利五笔 · 左键切换中英，右键打开菜单"))
+        })
     }
 }
 
 impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     fn OnClick(&self, click: TfLBIClick, pt: &POINT, _prcarea: *const RECT) -> Result<()> {
-        // 记下每一次点击：真机上「点一下没反应」与「系统重复发点击」在日志里
-        // 长得完全一样（两次切换），只有这个计数能分辨。
-        tsf_info!(
-            "语言栏：OnClick click={} 当前={}",
-            match click {
-                TF_LBI_CLK_LEFT => "左",
-                TF_LBI_CLK_RIGHT => "右",
-                _ => "其它",
-            },
-            mode_name(self.mode.get())
-        );
-        if click == TF_LBI_CLK_LEFT {
-            self.toggle_mode();
-        } else if click == TF_LBI_CLK_RIGHT {
-            self.show_menu(pt);
-        }
-        Ok(())
+        guarded("LangBar::OnClick", Ok(()), || {
+            // 记下每一次点击：真机上「点一下没反应」与「系统重复发点击」在日志里
+            // 长得完全一样（两次切换），只有这个计数能分辨。
+            tsf_info!(
+                "语言栏：OnClick click={} 当前={}",
+                match click {
+                    TF_LBI_CLK_LEFT => "左",
+                    TF_LBI_CLK_RIGHT => "右",
+                    _ => "其它",
+                },
+                mode_name(self.mode.get())
+            );
+            if click == TF_LBI_CLK_LEFT {
+                self.toggle_mode();
+            } else if click == TF_LBI_CLK_RIGHT {
+                self.show_menu(pt);
+            }
+            Ok(())
+        })
     }
 
     fn InitMenu(&self, pmenu: Ref<ITfMenu>) -> Result<()> {
-        let Ok(menu) = pmenu.ok() else {
-            return Ok(());
-        };
-        let settings: Vec<u16> = "设置…".encode_utf16().collect();
-        let data: Vec<u16> = "打开词库文件夹".encode_utf16().collect();
-        unsafe {
-            menu.AddMenuItem(
-                ID_SETTINGS,
-                0,
-                HBITMAP::default(),
-                HBITMAP::default(),
-                &settings,
-                std::ptr::null_mut(),
-            )?;
-            menu.AddMenuItem(
-                0,
-                TF_LBMENUF_SEPARATOR,
-                HBITMAP::default(),
-                HBITMAP::default(),
-                &[],
-                std::ptr::null_mut(),
-            )?;
-            menu.AddMenuItem(
-                ID_DATA_DIR,
-                0,
-                HBITMAP::default(),
-                HBITMAP::default(),
-                &data,
-                std::ptr::null_mut(),
-            )?;
-        }
-        Ok(())
+        guarded("LangBar::InitMenu", Ok(()), || {
+            let Ok(menu) = pmenu.ok() else {
+                return Ok(());
+            };
+            let settings: Vec<u16> = "设置…".encode_utf16().collect();
+            let data: Vec<u16> = "打开词库文件夹".encode_utf16().collect();
+            unsafe {
+                menu.AddMenuItem(
+                    ID_SETTINGS,
+                    0,
+                    HBITMAP::default(),
+                    HBITMAP::default(),
+                    &settings,
+                    std::ptr::null_mut(),
+                )?;
+                menu.AddMenuItem(
+                    0,
+                    TF_LBMENUF_SEPARATOR,
+                    HBITMAP::default(),
+                    HBITMAP::default(),
+                    &[],
+                    std::ptr::null_mut(),
+                )?;
+                menu.AddMenuItem(
+                    ID_DATA_DIR,
+                    0,
+                    HBITMAP::default(),
+                    HBITMAP::default(),
+                    &data,
+                    std::ptr::null_mut(),
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn OnMenuSelect(&self, wid: u32) -> Result<()> {
-        self.run_action(wid);
-        Ok(())
+        guarded("LangBar::OnMenuSelect", Ok(()), || {
+            self.run_action(wid);
+            Ok(())
+        })
     }
 
     fn GetIcon(&self) -> Result<HICON> {
-        *LAST_GETICON.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        let mode = self.mode.get();
-        let icon = icon_for(mode);
-        match &icon {
-            Ok(h) => tsf_info!("语言栏：GetIcon({}) → {:#x}", mode_name(mode), h.0 as isize),
-            Err(e) => tsf_error!("语言栏：GetIcon({}) 失败：{e}", mode_name(mode)),
-        }
-        icon
+        guarded("LangBar::GetIcon", Ok(HICON::default()), || {
+            *LAST_GETICON.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            let mode = self.mode.get();
+            let icon = icon_for(mode);
+            match &icon {
+                Ok(h) => tsf_info!("语言栏：GetIcon({}) → {:#x}", mode_name(mode), h.0 as isize),
+                Err(e) => tsf_error!("语言栏：GetIcon({}) 失败：{e}", mode_name(mode)),
+            }
+            icon
+        })
     }
 
     fn GetText(&self) -> Result<BSTR> {
-        Ok(BSTR::from(ITEM_TEXT))
+        guarded("LangBar::GetText", Ok(BSTR::new()), || {
+            Ok(BSTR::from(ITEM_TEXT))
+        })
     }
 }
 
@@ -809,33 +828,45 @@ fn connect_err(code: i32) -> windows::core::Error {
 
 impl ITfSource_Impl for LangBarButton_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<IUnknown>) -> Result<u32> {
-        unsafe {
-            if *riid != ITfLangBarItemSink::IID {
-                return Err(connect_err(CONNECT_E_CANNOTCONNECT));
-            }
-        }
-        let Ok(unk) = punk.ok() else {
-            return Err(connect_err(CONNECT_E_CANNOTCONNECT));
-        };
-        let sink: ITfLangBarItemSink = unk.cast()?;
-        let mut slot = self.sink.borrow_mut();
-        if slot.is_some() {
-            return Err(connect_err(CONNECT_E_ADVISELIMIT));
-        }
-        *slot = Some(sink);
-        self.advised.set(true);
-        Ok(SINK_COOKIE)
+        guarded(
+            "LangBar::AdviseSink",
+            Err(connect_err(CONNECT_E_CANNOTCONNECT)),
+            || {
+                unsafe {
+                    if *riid != ITfLangBarItemSink::IID {
+                        return Err(connect_err(CONNECT_E_CANNOTCONNECT));
+                    }
+                }
+                let Ok(unk) = punk.ok() else {
+                    return Err(connect_err(CONNECT_E_CANNOTCONNECT));
+                };
+                let sink: ITfLangBarItemSink = unk.cast()?;
+                let mut slot = self.sink.borrow_mut();
+                if slot.is_some() {
+                    return Err(connect_err(CONNECT_E_ADVISELIMIT));
+                }
+                *slot = Some(sink);
+                self.advised.set(true);
+                Ok(SINK_COOKIE)
+            },
+        )
     }
 
     fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
-        if dwcookie != SINK_COOKIE {
-            return Err(connect_err(CONNECT_E_NOCONNECTION));
-        }
-        if self.sink.borrow_mut().take().is_none() {
-            return Err(connect_err(CONNECT_E_NOCONNECTION));
-        }
-        self.advised.set(false);
-        Ok(())
+        guarded(
+            "LangBar::UnadviseSink",
+            Err(connect_err(CONNECT_E_NOCONNECTION)),
+            || {
+                if dwcookie != SINK_COOKIE {
+                    return Err(connect_err(CONNECT_E_NOCONNECTION));
+                }
+                if self.sink.borrow_mut().take().is_none() {
+                    return Err(connect_err(CONNECT_E_NOCONNECTION));
+                }
+                self.advised.set(false);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1159,7 +1190,9 @@ struct RecordingSink {
 
 impl windows::Win32::UI::TextServices::ITfLangBarItemSink_Impl for RecordingSink_Impl {
     fn OnUpdate(&self, dwflags: u32) -> Result<()> {
-        self.updates.set(dwflags);
-        Ok(())
+        guarded("LangBar::OnUpdate", Ok(()), || {
+            self.updates.set(dwflags);
+            Ok(())
+        })
     }
 }

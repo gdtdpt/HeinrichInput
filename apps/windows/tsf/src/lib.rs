@@ -102,6 +102,22 @@ fn guid_text(g: &GUID) -> String {
     )
 }
 
+/// 拦截 panic（D120，全 crate 的 COM 回调统一入口）。
+///
+/// **这一层不是可选的**：panic 跨出 `extern "system"` 边界是未定义行为，
+/// Rust 会直接 abort——D119 在 Weixin 里实证过一次。所以每个会回到系统
+/// 的回调（COM 方法、窗口过程）体都必须包在这里面。ui crate 是独立
+/// workspace 成员，它自己的窗口过程有同构的兜底，这里管不到它。
+pub(crate) fn guarded<T>(what: &'static str, fallback: T, body: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(v) => v,
+        Err(_) => {
+            tsf_error!("panic 被拦截于 {}，返回降级值", what);
+            fallback
+        }
+    }
+}
+
 /// DLL 入口。
 ///
 /// **这里只做两件事**：`DisableThreadLibraryCalls`——告诉系统「不需要给我
@@ -198,27 +214,35 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> windows::core::Result<()> {
-        // 聚合（punkOuter 非空）我们不支持：没有需要被聚合的理由。
-        if !punkouter.is_null() {
-            return Err(CLASS_E_CLASSNOTAVAILABLE.into());
-        }
-        if ppv.is_null() {
-            return Err(E_POINTER.into());
-        }
-        if !riid.is_null() {
-            tsf_info!(
-                "CreateInstance riid={}（{}）",
-                guid_text(unsafe { &*riid }),
-                who()
-            );
-        }
-        let service: IUnknown = TextService::new().into_object().into_interface();
-        unsafe { service.query(riid, ppv).ok()? };
-        Ok(())
+        guarded(
+            "ClassFactory::CreateInstance",
+            Err(E_POINTER.into()),
+            || {
+                // 聚合（punkOuter 非空）我们不支持：没有需要被聚合的理由。
+                if !punkouter.is_null() {
+                    return Err(CLASS_E_CLASSNOTAVAILABLE.into());
+                }
+                if ppv.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                if !riid.is_null() {
+                    tsf_info!(
+                        "CreateInstance riid={}（{}）",
+                        guid_text(unsafe { &*riid }),
+                        who()
+                    );
+                }
+                let service: IUnknown = TextService::new().into_object().into_interface();
+                unsafe { service.query(riid, ppv).ok()? };
+                Ok(())
+            },
+        )
     }
 
     fn LockServer(&self, flock: BOOL) -> windows::core::Result<()> {
-        unsafe { CoLockObjectExternal(self.as_interface_ref(), flock.as_bool(), true) }
+        guarded("ClassFactory::LockServer", Ok(()), || unsafe {
+            CoLockObjectExternal(self.as_interface_ref(), flock.as_bool(), true)
+        })
     }
 }
 
